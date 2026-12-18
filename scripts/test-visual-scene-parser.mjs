@@ -179,9 +179,24 @@ assert.match(reasons[0], /foreach/);
 // `to[...]` segments are editable since the circuit tools landed: options are
 // preserved verbatim and the endpoints stay draggable.
 assert.equal(reasons[1], 'editable'); // to[bend left]
-assert.equal(reasons[2], 'path syntax outside the supported subset'); // named coords
-assert.equal(reasons[3], 'path syntax outside the supported subset'); // polar
-assert.match(reasons[4], /scope/);
+// `(a)` and `(b)` are names no node in the picture declares. The statement is
+// still source-only, but the reason now says which part the editor could not
+// place rather than blaming the syntax — the syntax is fine.
+assert.equal(reasons[2], 'refers to a coordinate the visual editor cannot resolve');
+// Polar is editable since Phase 3.2: `(30:2)` is as numeric as `(1.73, 1)`,
+// and the writer puts a dragged one back in polar form.
+assert.equal(reasons[3], 'editable'); // polar
+// A `shift={(1,1)}` scope is a transform frame the editor can mirror, so its
+// contents are editable since Phase 5 — drawn through the frame, patched in
+// the coordinates the source actually writes.
+assert.equal(reasons[4], 'editable');
+const scoped = p1[4];
+assert.ok(scoped.scopeTransform, 'the scope frame rides along with the object');
+assert.deepEqual(
+	[scoped.scopeTransform.tx, scoped.scopeTransform.ty],
+	[1, 1],
+	'and it is the shift the scope asked for',
+);
 // The custom user style is preserved and the statement stays editable —
 // unknown option tokens are not a reason to lock.
 assert.equal(reasons[5], 'editable');
@@ -251,5 +266,241 @@ assert.equal(multi.objects[1].pictureIndex, 1);
 const scaled = parseTikzScene('\\begin{tikzpicture}[scale=2, yscale=0.5]\n\\draw (1,1) -- (2,2);\n\\end{tikzpicture}');
 assert.deepEqual(scaled.pictures[0].scale, { x: 2, y: 0.5 });
 assert.equal(scaled.pictures[0].editable, true);
+
+
+/* --- coordinates borrowed from another object ------------------------------ */
+
+{
+	// A wire dropped on a transistor's gate is written as `(Q1.gate)`, so the
+	// wire follows the transistor when it moves. The editor has to be able to
+	// read that back: without it the statement would lock and the wire would
+	// vanish from the canvas the moment it was drawn.
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\node[nmos] (Q1) at (2,1) {};',
+		'\\draw (Q1.gate) -- (0,1);',
+		'\\draw (Q1.drain) -- ++(0,1);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	assert.equal(scene.objects.filter(object => object.type === 'locked').length, 0);
+
+	const [, gate, drain] = scene.objects;
+	const at = object => object.elements
+		.filter(element => element.kind === 'coord')
+		.map(element => element.coord.resolved);
+	// circuitikz puts an nmos gate 0.98cm left of the node's origin.
+	assert.ok(Math.abs(at(gate)[0].x - 1.02) < 0.01, `gate x ${at(gate)[0].x}`);
+	assert.ok(Math.abs(at(gate)[0].y - 1) < 1e-9);
+	// A `++` chain measures from the reference, which is only known after the
+	// node is: the chain is resolved a second time once it is.
+	assert.ok(Math.abs(at(drain)[0].y - 1.77) < 0.01, `drain y ${at(drain)[0].y}`);
+	assert.ok(Math.abs(at(drain)[1].y - 2.77) < 0.01, 'the ++ hop follows the reference');
+	// The reference is recorded, so an editor can tell an anchored endpoint
+	// from one that merely happens to sit on a pin.
+	assert.deepEqual(
+		scene.objects[1].elements.find(element => element.kind === 'coord').coord.ref,
+		{ node: 'Q1', anchor: 'gate' },
+	);
+}
+
+{
+	// A node may be placed at another node's pin, and a third may refer to it:
+	// resolution iterates rather than assuming one level.
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\node[nmos] (Q1) at (2,1) {};',
+		'\\node[ground] (G) at (Q1.source) {};',
+		'\\draw (G) -- (0,0);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	assert.equal(scene.objects.filter(object => object.type === 'locked').length, 0);
+	const ground = scene.objects[1];
+	assert.ok(Math.abs(ground.at.resolved.y - 0.23) < 0.01, `ground y ${ground.at.resolved.y}`);
+	assert.deepEqual(ground.at.ref, { node: 'Q1', anchor: 'source' });
+	const wire = scene.objects[2].elements.filter(element => element.kind === 'coord');
+	assert.ok(Math.abs(wire[0].coord.resolved.y - 0.23) < 0.01, 'the wire starts at the ground');
+}
+
+{
+	// A plain `\coordinate` is a node too, so `(a)` resolves the same way.
+	const scene = parseTikzScene(
+		'\\begin{tikzpicture}\n\\coordinate (a) at (1,2);\n\\draw (a) -- (3,4);\n\\end{tikzpicture}',
+	);
+	assert.equal(scene.objects.filter(object => object.type === 'locked').length, 0);
+	const start = scene.objects[1].elements.find(element => element.kind === 'coord').coord;
+	assert.deepEqual(start.resolved, { x: 1, y: 2 });
+}
+
+{
+	// An anchor that is real LaTeX but not one the editor knows where to put
+	// (every pgf shape has `north`, `text` and a dozen internals) locks the
+	// statement rather than guessing at a position.
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\node[nmos] (Q1) at (2,1) {};',
+		'\\draw (Q1.north) -- (0,1);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	const locked = scene.objects.filter(object => object.type === 'locked');
+	assert.equal(locked.length, 1);
+	assert.match(locked[0].reason, /cannot resolve/);
+	// The node itself is untouched: one bad reference is not the picture's bug.
+	assert.equal(scene.objects[0].type, 'node');
+}
+
+{
+	// A reference cannot reach into another picture, where TikZ could not
+	// resolve it either.
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}\n\\node[nmos] (Q1) at (0,0) {};\n\\end{tikzpicture}',
+		'\\begin{tikzpicture}\n\\draw (Q1.gate) -- (1,0);\n\\end{tikzpicture}',
+	].join('\n'));
+	assert.equal(scene.objects.filter(object => object.type === 'locked').length, 1);
+}
+
+// --- polar coordinates ------------------------------------------------------
+
+{
+	// `(angle:radius)` resolves to a position like any other point, so a
+	// statement using it is drawn and editable rather than locked.
+	const scene = parseTikzScene('\\begin{tikzpicture}\n\\draw (0:2) -- (90:2) -- (210:1.5cm);\n\\end{tikzpicture}');
+	const path = scene.objects.find(object => object.type === 'path');
+	assert.ok(path, 'a polar path is not locked');
+	const points = path.elements.filter(element => element.kind === 'coord').map(element => element.coord);
+	assert.ok(points.every(point => point.polar), 'every point remembers it was polar');
+	const near = (point, x, y) => Math.hypot(point.resolved.x - x, point.resolved.y - y) < 1e-3;
+	assert.ok(near(points[0], 2, 0), `0:2 → (2,0): ${JSON.stringify(points[0].resolved)}`);
+	assert.ok(near(points[1], 0, 2), `90:2 → (0,2): ${JSON.stringify(points[1].resolved)}`);
+	assert.ok(near(points[2], -1.299, -0.75), `210:1.5cm: ${JSON.stringify(points[2].resolved)}`);
+	assert.equal(points[2].polar.unit, 'cm', 'the unit is kept for the write-back');
+	assert.equal(points[0].polar.unit, '', 'a bare radius has no unit');
+
+	// Relative polar offsets chain like relative cartesian ones.
+	const chained = parseTikzScene('\\begin{tikzpicture}\n\\draw (1,1) -- ++(0:2) -- ++(90:1);\n\\end{tikzpicture}')
+		.objects.find(object => object.type === 'path')
+		.elements.filter(element => element.kind === 'coord')
+		.map(element => element.coord.resolved);
+	assert.ok(Math.hypot(chained[1].x - 3, chained[1].y - 1) < 1e-3, JSON.stringify(chained[1]));
+	assert.ok(Math.hypot(chained[2].x - 3, chained[2].y - 2) < 1e-3, JSON.stringify(chained[2]));
+
+	// A malformed one still locks rather than guessing.
+	const bad = parseTikzScene('\\begin{tikzpicture}\n\\draw (0:) -- (1,1);\n\\end{tikzpicture}');
+	assert.equal(bad.objects.filter(object => object.type === 'locked').length, 1);
+}
+
+// --- \matrix is seen ---------------------------------------------------------
+
+{
+	// It used to produce no object at all: nothing in the Objects panel, no
+	// ghost, no diagnostic. The user's statement was invisible to the editor
+	// and they were never told.
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\matrix[row sep=3mm] (m) at (0,0) { \\node {a}; & \\node {b}; \\\\ };',
+		'\\draw (0,0) -- (1,1);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	const matrix = scene.objects.find(object => object.command === 'matrix');
+	assert.ok(matrix, 'the matrix is an object now');
+	assert.equal(matrix.type, 'locked', 'and a locked one — it is not editable');
+	assert.match(matrix.reason, /source-only/);
+	// Its span covers the whole statement, semicolons inside the body and all.
+	assert.ok(scene.source.slice(matrix.span.from, matrix.span.to).endsWith('};'),
+		'the span ends at the statement, not at the first inner semicolon');
+	// And the statement after it still parses, which is the real risk of
+	// scanning a body full of `;` and `&`.
+	assert.ok(scene.objects.some(object => object.type === 'path'), 'the next statement survives');
+	assert.ok(scene.diagnostics.some(diagnostic => /source-only/.test(diagnostic.message)),
+		'the user is told');
+}
+
+// --- scopes -----------------------------------------------------------------
+
+{
+	// A scope is a transform frame, and a style-only scope is no frame at
+	// all: `[thick, blue]` names no transform key, so the contents are drawn
+	// and edited exactly as they would be at picture level.
+	const style = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\begin{scope}[thick, blue]',
+		'\\draw (0,0) -- (1,1);',
+		'\\end{scope}',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	const styled = style.objects[0];
+	assert.equal(styled.type, 'path', 'a style scope does not lock its contents');
+	assert.equal(styled.scopeTransform, undefined, 'and carries no frame');
+
+	// Transform scopes compose outwards, so a shift around a scale puts the
+	// contents where TikZ would.
+	const nested = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\begin{scope}[shift={(2,0)}]',
+		'\\begin{scope}[scale=2]',
+		'\\draw (0,0) -- (1,1);',
+		'\\end{scope}',
+		'\\end{scope}',
+		'\\draw (0,0) -- (3,0);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	const inner = nested.objects[0];
+	assert.equal(inner.type, 'path');
+	assert.deepEqual(
+		[inner.scopeTransform.a, inner.scopeTransform.d, inner.scopeTransform.tx],
+		[2, 2, 2],
+		'scale inside shift',
+	);
+	// The coordinates themselves are untouched: a scope changes where a
+	// statement draws, not what it says.
+	const written = inner.elements.filter(element => element.kind === 'coord')
+		.map(element => [element.coord.x, element.coord.y]);
+	assert.deepEqual(written, [[0, 0], [1, 1]]);
+	// And `\end{scope}` really ends it.
+	assert.equal(nested.objects[1].scopeTransform, undefined, 'the frame is popped');
+
+	// A scope option the editor cannot mirror locks its contents, with the
+	// same kind of reason a picture option gets.
+	const refused = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'\\begin{scope}[cm={1,0,0,1,(0,0)}]',
+		'\\draw (0,0) -- (1,1);',
+		'\\begin{scope}[scale=2]',
+		'\\draw (0,0) -- (1,0);',
+		'\\end{scope}',
+		'\\end{scope}',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	assert.equal(refused.objects.length, 2);
+	for (const object of refused.objects) {
+		assert.equal(object.type, 'locked', 'the lock is inherited by inner scopes');
+		assert.match(object.reason, /scope's "cm=/);
+	}
+}
+
+// --- \shade, \shadedraw and \pattern are paths, not source-only -------------
+{
+	const scene = parseTikzScene([
+		'\\begin{tikzpicture}',
+		'  \\shade (0,0) rectangle (2,1);',
+		'  \\shadedraw[top color=red, bottom color=white] (0,2) rectangle (2,3);',
+		'  \\pattern[pattern=bricks] (3,0) rectangle (5,1);',
+		'\\end{tikzpicture}',
+	].join('\n'));
+	assert.deepEqual(
+		scene.objects.map(object => object.type), ['path', 'path', 'path'],
+		scene.objects.map(object => object.reason).join(' | '),
+	);
+	assert.deepEqual(
+		scene.objects.map(object => object.command), ['shade', 'shadedraw', 'pattern'],
+	);
+	// The geometry is read, so they move, align and snap like any other path.
+	assert.deepEqual(
+		scene.objects[0].elements.filter(element => element.kind === 'coord')
+			.map(element => [element.coord.x, element.coord.y]),
+		[[0, 0], [2, 1]],
+	);
+	// And nothing is reported as preserved-but-uneditable.
+	assert.deepEqual(scene.diagnostics, []);
+}
 
 console.log('visual-scene-parser: ok');

@@ -1,4 +1,4 @@
-import type { SourcePatch, SourceSpan } from './sceneTypes';
+import type { SourcePatch } from './sceneTypes';
 
 /**
  * Span-based, lossless source patching for the visual editor.
@@ -55,17 +55,6 @@ export function applySourcePatches(
 	return { kind: 'success', source: parts.join('') };
 }
 
-/** Sorted, validated patches, or null when the batch is not applicable. */
-export function normalizePatches(
-	source: string,
-	patches: readonly SourcePatch[],
-): SourcePatch[] | null {
-	const applied = applySourcePatches(source, patches);
-	if (applied.kind !== 'success') {
-		return null;
-	}
-	return [...patches].sort((a, b) => a.oldSpan.from - b.oldSpan.from);
-}
 
 export interface BodyPosition {
 	/** 0-based line index within the fence body. */
@@ -87,6 +76,4 @@ export function bodyOffsetToPosition(body: string, offset: number): BodyPosition
 	return { line, ch: clamped - lineStart };
 }
 
-export function spanLength(span: SourceSpan): number {
-	return span.to - span.from;
-}
+

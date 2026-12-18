@@ -1,4 +1,12 @@
 import {
+	CATEGORY_NODE_PREFIX,
+	CIRCUIT_CATALOG,
+	CIRCUIT_CATEGORY_LABELS,
+	CIRCUIT_CATEGORY_ORDER,
+	type CircuitComponent,
+} from './circuitCatalog';
+import { DIAGRAM_PALETTE, hsvToRgb, normalizeHex, rgbToHsv } from './colorPalette';
+import {
 	CAL_MARKER_MAX_RGB,
 	CAL_MARKER_MIN_RGB,
 	clientPointToTikzCoordinate,
@@ -7,14 +15,18 @@ import {
 	type TikzCoordinate,
 } from '../utils/coordinatePick';
 import type { TikzBlock, RenderImageResult } from '../core/types';
-import { parseTikzScene, insertionPicture } from './tikzSceneParser';
+import { parseTikzScene, insertionPicture, resolveCoordinateChain } from './tikzSceneParser';
 import {
+	bendPrimitive,
+	bendThroughPoint,
 	circuitBipoleName,
 	containmentHit,
 	circuitNodeGlyphPrimitives,
 	hitTestCandidates,
 	hitTestHandles,
 	hitTestScene,
+	objectTransform,
+	pinCandidates,
 	pointInsideGeometry,
 	resolveLockedGhosts,
 	resolveObjectGeometry,
@@ -34,6 +46,7 @@ import {
 	matchAspect,
 	panViewBox,
 	pinchViewBox,
+	revealViewBox,
 	viewBoxFromCmBounds,
 	zoomViewBox,
 	type PinchState,
@@ -81,12 +94,19 @@ import {
 	generateNode,
 	generatePolyline,
 	generateRectangle,
+	commandRewritePatches,
 	diamondPoints,
-	insertStatementBeforePatches,
+	fillModeCommand,
+	generateAxis,
+	generateBend,
 	insertStatementPatches,
 	lengthTokenPatch,
+	nextNodeName,
+	pathBendDeg,
 	penPositionsBefore,
 	polygonPoints,
+	setBendPatches,
+	reorderObjectsPatches,
 	starPoints,
 	styleEditPatches,
 	translateObjectPatches,
@@ -94,8 +114,8 @@ import {
 } from './tikzWriter';
 import { catmullRomToBezier } from './freehand';
 import {
-	applyStyleEdit,
 	ARROW_TIP_KINDS,
+	commandImpliedStyle,
 	EDITOR_PATTERN_DECLARATIONS,
 	parseOptionStyle,
 	PATTERN_NAMES,
@@ -145,10 +165,12 @@ import {
 	rgbToHex,
 	splitColorShade,
 	tikzColorToRgb,
-	TIKZ_COLOR_NAMES,
+	clearDocumentColors,
+	documentColorEntries,
+	missingColorDeclarations,
+	setDocumentColorSource,
 	XCOLOR_RGB,
 } from './tikzColors';
-import { floodFillRegion, type FloodFillRegion } from './floodFill';
 import {
 	applyLinear,
 	applyToPoint,
@@ -161,7 +183,10 @@ import {
 import { recognizeStroke, type RecognizedShape } from './shapeRecognition';
 import { compileFunction, describeFunctionProblem, sampleFunctionRuns } from './functionPlot';
 import type {
+	AnchoredPoint,
 	ArrowTipKind,
+	CoordinateRef,
+	CoordinateToken,
 	EditorToolId,
 	ObjectStyle,
 	PictureTransform,
@@ -202,6 +227,10 @@ export interface VisualEditorHost {
 	redo(): void;
 }
 
+/** How many recently used circuit components the menu keeps. */
+const CIRCUIT_RECENTS_MAX = 8;
+const CIRCUIT_RECENTS_KEY = 'luatikz:visual-editor:circuit-recents';
+
 interface ToolButtonSpec {
 	tool: EditorToolId;
 	label: string;
@@ -212,15 +241,67 @@ interface ToolButtonSpec {
 const TOOL_BUTTONS: ToolButtonSpec[] = [
 	{ tool: 'select', label: 'Select', icon: 'select', key: 'V' },
 	{ tool: 'pan', label: 'Pan', icon: 'pan', key: 'H' },
-	{ tool: 'line', label: 'Line', icon: 'line', key: 'L' },
-	{ tool: 'arrow', label: 'Arrow', icon: 'arrow', key: 'A' },
 	{ tool: 'path', label: 'Path', icon: 'path', key: 'P' },
 	{ tool: 'bezier', label: 'Bézier', icon: 'bezier', key: 'B' },
 	{ tool: 'freehand', label: 'Freehand', icon: 'freehand', key: 'F' },
-	{ tool: 'paint', label: 'Paint fill', icon: 'paint', key: 'K' },
 	{ tool: 'text', label: 'Text node', icon: 'text', key: 'T' },
 	{ tool: 'math', label: 'Math node', icon: 'math' },
-	{ tool: 'plot', label: 'Function plot', icon: 'plot' },
+];
+
+/**
+ * Tools that share one toolbar button and expand into a small menu.
+ *
+ * Line and Arrow each gained variants that belong with them rather than in
+ * Shapes: a junction dot is the thing you place *on* a line, and an arc is
+ * the same two-point gesture with a bend. The button adopts the active
+ * member's icon, and the single-key shortcut still arms the plain one, so
+ * the common case costs no extra click.
+ */
+interface ToolGroupSpec {
+	id: string;
+	label: string;
+	icon: EditorIconName;
+	/** The flat tool this group's button is inserted before; null puts it last. */
+	before: EditorToolId | null;
+	members: ToolButtonSpec[];
+}
+
+const TOOL_GROUPS: ToolGroupSpec[] = [
+	{
+		id: 'line',
+		label: 'Line',
+		icon: 'line',
+		before: 'path',
+		members: [
+			{ tool: 'line', label: 'Line', icon: 'line', key: 'L' },
+			{ tool: 'dot', label: 'Dot (junction)', icon: 'dot' },
+			{ tool: 'arc-line', label: 'Arc line', icon: 'arc-line' },
+		],
+	},
+	{
+		id: 'arrow',
+		label: 'Arrow',
+		icon: 'arrow',
+		before: 'path',
+		members: [
+			{ tool: 'arrow', label: 'Arrow', icon: 'arrow', key: 'A' },
+			{ tool: 'double-arrow', label: 'Double arrow', icon: 'double-arrow' },
+			{ tool: 'arc-arrow', label: 'Arc arrow', icon: 'arc-arrow' },
+		],
+	},
+	{
+		// A plot and the axes it is drawn against are two halves of the same
+		// job, and the axes were the piece you had to leave the editor and
+		// type by hand.
+		id: 'plot',
+		label: 'Plot',
+		icon: 'plot',
+		before: null,
+		members: [
+			{ tool: 'plot', label: 'Function', icon: 'plot' },
+			{ tool: 'axes', label: 'Axes', icon: 'axes' },
+		],
+	},
 ];
 
 /** Shape tools grouped behind the single Shapes menu button. */
@@ -255,61 +336,58 @@ const PICTURE_WIDTH_PRESETS: ReadonlyArray<[string, string]> = [
 	['25%', '25%'],
 ];
 
-/** One entry of the Circuit components menu. */
-interface CircuitComponentSpec {
-	id: string;
-	label: string;
-	/** circuitikz bipole key for `to[...]`; null places a point node. */
-	bipole: string | null;
-	/** pgf node shape for point components (`ground`, `circ`). */
-	nodeShape?: string;
-	icon: EditorIconName;
-}
+/**
+ * Line width of a resistor's zigzag, as a multiple of the path's own width.
+ * See {@link VisualEditor.patternLibraryPatches}.
+ */
+const RESISTOR_THICKNESS = 1;
 
-/** Circuit components behind the single Circuit menu button (circuitikz). */
-const CIRCUIT_COMPONENTS: CircuitComponentSpec[] = [
-	{ id: 'resistor', label: 'Resistor', bipole: 'R', icon: 'c-resistor' },
-	// `generic` is the version-safe name of the rectangular (european) body.
-	{ id: 'resistor-box', label: 'Resistor (box)', bipole: 'generic', icon: 'c-resistor-box' },
-	{ id: 'capacitor', label: 'Capacitor', bipole: 'C', icon: 'c-capacitor' },
-	{ id: 'inductor', label: 'Inductor', bipole: 'L', icon: 'c-inductor' },
-	// The american forms: a voltage source drawn with +/− (not the european
-	// line-through-circle that `V` gives by default), current with an arrow.
-	{ id: 'voltage-source', label: 'Voltage source', bipole: 'american voltage source', icon: 'c-voltage' },
-	// The single-cell form: long/short plates.
-	{ id: 'voltage-cell', label: 'Voltage source (cell)', bipole: 'battery1', icon: 'c-cell' },
-	{ id: 'current-source', label: 'Current source', bipole: 'american current source', icon: 'c-current' },
-	// Dependent (controlled) sources: the american rhombus bodies, the form
-	// every circuits course draws for a source whose value depends on
-	// another branch's voltage or current.
-	{ id: 'dep-voltage-source', label: 'Dependent voltage source', bipole: 'american controlled voltage source', icon: 'c-dep-voltage' },
-	{ id: 'dep-current-source', label: 'Dependent current source', bipole: 'american controlled current source', icon: 'c-dep-current' },
-	{ id: 'dep-empty-source', label: 'Dependent source (blank)', bipole: 'empty controlled source', icon: 'c-dep-empty' },
-	{ id: 'battery', label: 'Battery', bipole: 'battery', icon: 'c-battery' },
-	{ id: 'diode', label: 'Diode', bipole: 'D*', icon: 'c-diode' },
-	{ id: 'led', label: 'LED', bipole: 'empty led', icon: 'c-led' },
-	{ id: 'switch', label: 'Switch', bipole: 'switch', icon: 'c-switch' },
-	{ id: 'lamp', label: 'Lamp', bipole: 'lamp', icon: 'c-lamp' },
-	{ id: 'ammeter', label: 'Ammeter', bipole: 'ammeter', icon: 'c-ammeter' },
-	{ id: 'voltmeter', label: 'Voltmeter', bipole: 'voltmeter', icon: 'c-voltmeter' },
-	{ id: 'dot', label: 'Dot (junction)', bipole: null, nodeShape: 'circ', icon: 'c-dot' },
-	{ id: 'ground', label: 'Ground', bipole: null, nodeShape: 'ground', icon: 'c-ground' },
+/**
+ * The bipoles drawn as a zigzag: plain, variable, potentiometer,
+ * photoresistor and the resistive sensor. `generic` — the European box — is
+ * deliberately absent: it has no zigzag to thin.
+ */
+const RESISTOR_BIPOLE_RE = /\bto\[\s*(?:v|p|ph|s)?R\s*[,=\]]/;
+
+/**
+ * The Style panel's two swatch rows: eight base xcolor names, then eight
+ * Okabe-Ito palette entries. Sixteen wells, eight to a row.
+ *
+ * It used to be three stacked bands — the full nine-entry palette, all
+ * nineteen xcolor names, and the fence's own colors — which took more
+ * vertical room than the rest of the panel put together. The inline picker
+ * above reaches every other color exactly, so the rows only have to carry
+ * the ones worth one click: neutrals and primaries that need no
+ * declaration, and the color-blind-safe set for anything that has to be
+ * told apart.
+ */
+const SWATCH_ROWS: ReadonlyArray<{ name: string; hex: string; title: string }> = [
+	...(['black', 'darkgray', 'gray', 'lightgray', 'white', 'red', 'green', 'blue'] as const)
+		.map(name => ({ name, hex: rgbToHex(XCOLOR_RGB[name]), title: name })),
+	...(['luatikzBlue', 'luatikzSky', 'luatikzGreen', 'luatikzYellow',
+		'luatikzOrange', 'luatikzVermilion', 'luatikzPurple', 'luatikzSlate'] as const)
+		.map(tex => {
+			const color = DIAGRAM_PALETTE.find(entry => entry.tex === tex)!;
+			return { name: color.tex, hex: `#${color.hex}`, title: color.label };
+		}),
 ];
+
 
 const KEY_TO_TOOL: Record<string, EditorToolId> = {
 	v: 'select', h: 'pan', l: 'line', a: 'arrow', p: 'path', b: 'bezier',
-	f: 'freehand', r: 'rect', c: 'circle', e: 'ellipse', t: 'text', k: 'paint',
+	f: 'freehand', r: 'rect', c: 'circle', e: 'ellipse', t: 'text',
 };
 
 type DragShapeTool =
-	| 'line' | 'arrow' | 'rect' | 'rounded-rect' | 'triangle' | 'circle'
+	| 'line' | 'arrow' | 'double-arrow' | 'axes'
+	| 'rect' | 'rounded-rect' | 'triangle' | 'circle'
 	| 'ellipse' | 'arc' | 'grid-path' | 'diamond' | 'polygon' | 'star';
 
 /** Default terminal-to-terminal span of a freshly placed circuit bipole. */
 const CIRCUIT_SPAN_CM = 2;
 
 type ActiveGesture =
-	| { kind: 'shape'; tool: DragShapeTool; start: TikzCoordinate; current: TikzCoordinate; shift: boolean }
+	| { kind: 'shape'; tool: DragShapeTool; start: AnchoredPoint; current: AnchoredPoint; shift: boolean }
 	| { kind: 'freehand'; draft: FreehandDraft; recognized: RecognizedShape | null }
 	| { kind: 'pen-click' }
 	| {
@@ -330,8 +408,10 @@ type ActiveGesture =
 		kind: 'handle';
 		objectId: string;
 		handle: ObjectHandle;
-		current: TikzCoordinate;
+		current: AnchoredPoint;
 		shift: boolean;
+		/** True once the pointer has left the handle it grabbed. */
+		moved: boolean;
 	}
 	| {
 		kind: 'rotate';
@@ -354,6 +434,53 @@ type ActiveGesture =
 	}
 	| null;
 
+/** Bends past this read as a loop, and pgf's own curve stops behaving. */
+const BEND_LIMIT_DEG = 170;
+
+const clampBend = (deg: number): number =>
+	Math.round(Math.max(-BEND_LIMIT_DEG, Math.min(BEND_LIMIT_DEG, deg)));
+
+/**
+ * The two arrows of a coordinate frame, from a drag that starts at the
+ * origin and ends at the far corner.
+ *
+ * Each axis reaches back past the origin by a short stub, so the pair reads
+ * as a crossed frame and not as an L. The stub is capped at a quarter of
+ * that axis's own length, or a small frame would be mostly stub.
+ *
+ * Null when the drag is flat in either direction: an axis of zero length is
+ * not something to write into somebody's note.
+ */
+function axesEndpoints(
+	origin: TikzCoordinate,
+	corner: TikzCoordinate,
+): {
+	x: { from: TikzCoordinate; to: TikzCoordinate; anchor: 'right' | 'left' };
+	y: { from: TikzCoordinate; to: TikzCoordinate; anchor: 'above' | 'below' };
+} | null {
+	const dx = corner.x - origin.x;
+	const dy = corner.y - origin.y;
+	if (Math.abs(dx) < 1e-3 || Math.abs(dy) < 1e-3) {
+		return null;
+	}
+	const stub = (span: number) => Math.sign(span) * Math.min(AXES_STUB_CM, Math.abs(span) / 4);
+	return {
+		x: {
+			from: { x: origin.x - stub(dx), y: origin.y },
+			to: { x: corner.x, y: origin.y },
+			anchor: dx > 0 ? 'right' : 'left',
+		},
+		y: {
+			from: { x: origin.x, y: origin.y - stub(dy) },
+			to: { x: origin.x, y: corner.y },
+			anchor: dy > 0 ? 'above' : 'below',
+		},
+	};
+}
+
+/** How far each axis reaches back past the origin. */
+const AXES_STUB_CM = 0.4;
+
 const CLICK_DRAG_THRESHOLD_CM = 0.06;
 const GRID_STEPS = [0.1, 0.25, 0.5, 1, 2];
 
@@ -361,9 +488,40 @@ const GRID_STEPS = [0.1, 0.25, 0.5, 1, 2];
  * the stroke into the recognized shape. */
 export const FREEHAND_HOLD_MS = 600;
 
-/** Hebrew runs (letters plus internal spaces), including presentation forms. */
-const HEBREW_RUN_RE =
-	/[֐-׿יִ-ﭏ](?:[֐-׿יִ-ﭏ\s]*[֐-׿יִ-ﭏ])?/g;
+/** Hebrew letters, including the presentation forms block. */
+const HEBREW_CLASS = '\u0590-\u05FF\uFB1D-\uFB4F';
+/**
+ * Direction-neutral characters a Hebrew run may absorb: digits and the
+ * punctuation that belongs to the sentence rather than to either script.
+ *
+ * TeX-significant characters (`{ } \ $ % & # _ ^ ~`) are deliberately absent
+ * — swallowing one into `\he{…}` would break the macro or the fence.
+ */
+const NEUTRAL_CLASS = '0-9.,:;!?\u2026\u0027"\u201C\u201D\u201E\u00AB\u00BB()\\[\\]\u2013\u2014/\\-';
+/**
+ * Brackets and quotes that may open a run, taken in only when they are not
+ * glued to a Latin word — `f(` keeps its bracket outside, a bare `(` before
+ * Hebrew comes in so it pairs with the closing one.
+ */
+const OPENER_CLASS = '(\\[{\u00AB\u201C\u201E\u0027"';
+
+/**
+ * A Hebrew run: the letters, any neutral punctuation and spaces *between*
+ * them, trailing neutrals that are not whitespace, and a leading opener.
+ *
+ * The in-between and trailing parts are what make a run a phrase rather than
+ * a word: `מעגל:` keeps its colon and `מעגל (טבעת)` is one run instead of two
+ * with bare parentheses stranded between them. Stranded neutrals are not
+ * cosmetic — outside `\he{…}` they are typeset left to right, so the colon
+ * of `מעגל:` lands on the wrong side of the word.
+ */
+const HEBREW_RUN_RE = new RegExp(
+	`(?:(?<![\\p{L}\\p{N}])[${OPENER_CLASS}]+)?`
+	+ `[${HEBREW_CLASS}]`
+	+ `(?:[${HEBREW_CLASS}${NEUTRAL_CLASS}\\s]*[${HEBREW_CLASS}])?`
+	+ `[${NEUTRAL_CLASS}]*`,
+	'gu',
+);
 
 /**
  * Wrap every Hebrew run in `\he{…}` so RTL text renders without the user
@@ -430,6 +588,15 @@ interface ColorControl {
 	setDisabled(disabled: boolean): void;
 }
 
+/** The inline saturation/value picker inside a {@link ColorControl}. */
+interface InlinePicker {
+	/** Move the picker to an `#RRGGBB` value, without reporting a pick. */
+	set(hex: string | null): void;
+	/** Mark the picker as holding the active color (no swatch matches it). */
+	setActive(active: boolean): void;
+	setDisabled(disabled: boolean): void;
+}
+
 /** Compact single-input color control for gradient/pattern colors. */
 interface MiniColorControl {
 	row: HTMLElement;
@@ -459,6 +626,17 @@ export class VisualTikzEditor {
 	private polygonSides = 5;
 	private starSpikes = 5;
 	private freehandSmoothingPx = FREEHAND_SMOOTHING_DEFAULT_PX;
+	/** Snap a released freehand stroke to a clean shape when one is recognized. */
+	private snapFreehandShapes = true;
+	/**
+	 * The stroke a release-snap replaced, so Escape can put it back.
+	 *
+	 * Only set for a snap the user did not ask for. Holding still mid-stroke
+	 * previews the shape and says "release to keep it", so that one is already
+	 * a choice; a snap on release is not, and silently discarding someone's ink
+	 * because it happened to look like a circle is worse than not snapping.
+	 */
+	private pendingFreehandSnap: { objectId: string; freehandStatement: string } | null = null;
 
 	private viewBox: ViewBox;
 	private pinch: PinchState | null = null;
@@ -470,7 +648,16 @@ export class VisualTikzEditor {
 	private freehandHoldTimer: number | null = null;
 	private freehandHoldAnchor: TikzCoordinate | null = null;
 	/** Multi-click path/bezier draft, persists across clicks. */
-	private clickDraft: { tool: 'path' | 'bezier'; points: TikzCoordinate[]; hover: TikzCoordinate | null } | null = null;
+	/**
+	 * A multi-click drawing in progress. Paths and Béziers take any number
+	 * of points; the arc tools take exactly three — start, end, and a point
+	 * the curve has to pass through.
+	 */
+	private clickDraft: {
+		tool: 'path' | 'bezier' | 'arc-line' | 'arc-arrow';
+		points: AnchoredPoint[];
+		hover: AnchoredPoint | null;
+	} | null = null;
 	private pendingSync: TikzBlock | null = null;
 
 	private readonly router: GestureRouter;
@@ -487,15 +674,38 @@ export class VisualTikzEditor {
 	private toolButtons = new Map<EditorToolId, HTMLButtonElement>();
 	private shapesButton!: HTMLButtonElement;
 	private shapesButtonIconName: EditorIconName = 'shapes';
+	/** The Order menu (bring to front / send to back) and its button. */
+	private orderButton: HTMLButtonElement | null = null;
+	private orderMenu: HTMLElement | null = null;
 	private shapeMenu!: HTMLElement;
 	private shapeMenuItems = new Map<EditorToolId, HTMLButtonElement>();
+	/** Line/Arrow menu buttons, by group id. */
+	private toolGroups = new Map<string, {
+		spec: ToolGroupSpec;
+		button: HTMLButtonElement;
+		menu: HTMLElement;
+		items: Map<EditorToolId, HTMLButtonElement>;
+		iconName: EditorIconName;
+	}>();
 	private circuitButton!: HTMLButtonElement;
 	private circuitButtonIconName: EditorIconName = 'circuit';
 	private circuitMenu!: HTMLElement;
 	private circuitMenuItems = new Map<string, HTMLButtonElement>();
-	private circuitComponent: CircuitComponentSpec = CIRCUIT_COMPONENTS[0];
+	private circuitComponent: CircuitComponent = CIRCUIT_CATALOG[0];
+	/** The component search box, and the ids most recently placed. */
+	private circuitSearch!: HTMLInputElement;
+	private circuitRecents: string[] = [];
+	private circuitRecentsSection!: HTMLElement;
+	/** Section heading per category, so an empty section can be hidden. */
+	private circuitSections = new Map<string, HTMLElement>();
+	private circuitRecentItems = new Map<string, HTMLButtonElement>();
 	/** Snapped cursor position while the circuit tool hovers the canvas. */
-	private circuitHover: TikzCoordinate | null = null;
+	private circuitHover: AnchoredPoint | null = null;
+	/**
+	 * Whether the move preview replaced rendered groups instead of sliding
+	 * them, which only clearing transforms cannot undo.
+	 */
+	private movePreviewRendered = false;
 	private propsPanel!: HTMLElement;
 	private picturePanel!: HTMLElement;
 	private pictureControls: {
@@ -550,6 +760,8 @@ export class VisualTikzEditor {
 		this.scene = parseTikzScene(initialBody);
 		this.viewBox = viewBoxFromCmBounds(DEFAULT_VIEWPORT_CM);
 		this.root = this.buildDom(container);
+		this.loadCircuitRecents();
+		this.refreshCircuitRecents();
 		this.setTool('select');
 		this.togglePanel('props', false);
 		this.togglePanel('picture', false);
@@ -624,12 +836,29 @@ export class VisualTikzEditor {
 		toolbar.setAttribute('role', 'toolbar');
 		toolbar.setAttribute('aria-label', 'Drawing tools');
 		const toolGroup = this.el('div', 'luatikz-ve-toolgroup', toolbar);
+		const groupsBefore = (tool: EditorToolId) =>
+			TOOL_GROUPS.filter(group => group.before === tool);
 		for (const spec of TOOL_BUTTONS) {
-			// The Shapes and Circuit menu buttons sit between the drawing
-			// tools and the text tools.
+			// Style sits with the drawing tools rather than with the other
+			// panel toggles: it is the panel you reach for while drawing,
+			// and on a narrow pane the toggles at the far end wrap away.
+			if (spec.tool === 'path') {
+				this.button(
+					toolGroup, 'Style', 'luatikz-ve-tool-btn luatikz-ve-props-toggle',
+					() => this.togglePanel('props'),
+					{ toggle: true, icon: 'style', title: 'Style panel' },
+				);
+				// Line and Arrow keep their place in the row, as menu buttons.
+				for (const group of groupsBefore('path')) {
+					this.buildToolGroupMenu(toolbar, toolGroup, group);
+				}
+			}
+			// The Shapes, Circuit and Order menu buttons sit between the
+			// drawing tools and the text tools.
 			if (spec.tool === 'text') {
 				this.buildShapeMenu(toolbar, toolGroup);
 				this.buildCircuitMenu(toolbar, toolGroup);
+				this.buildOrderMenu(toolbar, toolGroup);
 			}
 			const btn = this.button(
 				toolGroup,
@@ -645,13 +874,16 @@ export class VisualTikzEditor {
 			btn.dataset.tool = spec.tool;
 			this.toolButtons.set(spec.tool, btn);
 		}
+		// Plot closes the row, where the single Function button used to be.
+		for (const group of TOOL_GROUPS.filter(entry => entry.before === null)) {
+			this.buildToolGroupMenu(toolbar, toolGroup, group);
+		}
 
 		const actionGroup = this.el('div', 'luatikz-ve-actiongroup', toolbar);
 		this.button(actionGroup, 'Undo', 'luatikz-ve-undo', () => this.host.undo(), { icon: 'undo', title: 'Undo (Ctrl/Cmd+Z)' });
 		this.button(actionGroup, 'Redo', 'luatikz-ve-redo', () => this.host.redo(), { icon: 'redo', title: 'Redo (Ctrl/Cmd+Shift+Z)' });
 		this.button(actionGroup, 'Duplicate', 'luatikz-ve-duplicate', () => this.duplicateSelection(), { icon: 'duplicate', title: 'Duplicate selection (Ctrl/Cmd+D)' });
 		this.button(actionGroup, 'Delete', 'luatikz-ve-delete', () => this.deleteSelection(), { icon: 'delete', title: 'Delete selection (Del)' });
-		this.button(actionGroup, 'Style', 'luatikz-ve-props-toggle', () => this.togglePanel('props'), { toggle: true, icon: 'style', title: 'Style panel' });
 		this.button(actionGroup, 'Picture', 'luatikz-ve-picture-toggle', () => this.togglePanel('picture'), { toggle: true, icon: 'picture', title: 'Picture options (tikzpicture defaults, alignment)' });
 		this.button(actionGroup, 'Objects', 'luatikz-ve-objects-toggle', () => this.togglePanel('objects'), { toggle: true, icon: 'objects', title: 'Objects panel' });
 		this.button(actionGroup, 'Source', 'luatikz-ve-source-toggle', () => this.togglePanel('source'), { toggle: true, icon: 'source', title: 'TikZ source panel' });
@@ -784,6 +1016,137 @@ export class VisualTikzEditor {
 	}
 
 	/** One toolbar button for every shape tool, expanding into a menu. */
+	/**
+	 * One toolbar button standing for a small family of tools, expanding into
+	 * a menu — the same shape as the Shapes button, for Line and Arrow.
+	 */
+	private buildToolGroupMenu(
+		toolbar: HTMLElement,
+		toolGroup: HTMLElement,
+		spec: ToolGroupSpec,
+	): void {
+		const button = this.button(
+			toolGroup,
+			spec.label,
+			`luatikz-ve-tool-btn luatikz-ve-group-btn luatikz-ve-group-${spec.id}`,
+			() => this.toggleToolGroupMenu(spec.id),
+			{ toggle: true, icon: spec.icon, title: `${spec.label} tools` },
+		);
+		button.setAttribute('aria-haspopup', 'menu');
+		button.setAttribute('aria-expanded', 'false');
+		button.dataset.toolGroup = spec.id;
+
+		const menu = this.el('div', 'luatikz-ve-shape-menu luatikz-ve-group-menu luatikz-ve-hidden', toolbar);
+		menu.setAttribute('role', 'menu');
+		menu.setAttribute('aria-label', `${spec.label} tools`);
+		const items = new Map<EditorToolId, HTMLButtonElement>();
+		for (const member of spec.members) {
+			const item = this.el('button', 'luatikz-ve-shape-item', menu);
+			item.type = 'button';
+			item.setAttribute('role', 'menuitemradio');
+			item.setAttribute('aria-checked', 'false');
+			const icon = iconEl(this.doc, member.icon);
+			if (icon) {
+				item.appendChild(icon);
+			}
+			this.el('span', 'luatikz-ve-shape-item-label', item).textContent = member.label;
+			item.title = member.key ? `${member.label} (${member.key})` : member.label;
+			item.dataset.tool = member.tool;
+			item.addEventListener('click', () => this.setTool(member.tool), { signal: this.ac.signal });
+			items.set(member.tool, item);
+		}
+		this.toolGroups.set(spec.id, { spec, button, menu, items, iconName: spec.icon });
+
+		this.doc.addEventListener('pointerdown', event => {
+			if (!menu.classList.contains('luatikz-ve-hidden')
+				&& event.target instanceof this.doc.defaultView!.Node
+				&& !menu.contains(event.target) && !button.contains(event.target)) {
+				this.toggleToolGroupMenu(spec.id, false);
+			}
+		}, { signal: this.ac.signal, capture: true });
+	}
+
+	toggleToolGroupMenu(id: string, force?: boolean): void {
+		const group = this.toolGroups.get(id);
+		if (!group) {
+			return;
+		}
+		const open = force ?? group.menu.classList.contains('luatikz-ve-hidden');
+		for (const [other, entry] of this.toolGroups) {
+			const show = open && other === id;
+			entry.menu.classList.toggle('luatikz-ve-hidden', !show);
+			entry.button.setAttribute('aria-expanded', String(show));
+			if (show) {
+				entry.menu.style.left = `${entry.button.offsetLeft}px`;
+			}
+		}
+	}
+
+	/**
+	 * Z-order for the selection: bring to front, send to back.
+	 *
+	 * A toolbar menu rather than a block in the Style panel. Order is not a
+	 * property of an object, it is a thing you do to one — usually the
+	 * moment you notice a shape has vanished under another — and hunting for
+	 * it behind the Style toggle took longer than the action itself.
+	 */
+	private buildOrderMenu(toolbar: HTMLElement, toolGroup: HTMLElement): void {
+		const button = this.button(
+			toolGroup,
+			'Order',
+			'luatikz-ve-tool-btn luatikz-ve-order-btn',
+			() => this.toggleOrderMenu(),
+			{ icon: 'order', title: 'Order: bring to front, send to back' },
+		);
+		button.setAttribute('aria-haspopup', 'menu');
+		button.setAttribute('aria-expanded', 'false');
+
+		const menu = this.el('div', 'luatikz-ve-shape-menu luatikz-ve-order-menu luatikz-ve-hidden', toolbar);
+		menu.setAttribute('role', 'menu');
+		menu.setAttribute('aria-label', 'Order');
+		const item = (label: string, to: 'front' | 'back', title: string) => {
+			const entry = this.el('button', 'luatikz-ve-shape-item', menu);
+			entry.type = 'button';
+			entry.setAttribute('role', 'menuitem');
+			const icon = iconEl(this.doc, 'order');
+			if (icon) {
+				entry.appendChild(icon);
+			}
+			this.el('span', 'luatikz-ve-shape-item-label', entry).textContent = label;
+			entry.title = title;
+			entry.setAttribute('aria-label', label);
+			entry.dataset.order = to;
+			entry.addEventListener('click', () => {
+				this.toggleOrderMenu(false);
+				this.reorderSelection(to);
+			}, { signal: this.ac.signal });
+		};
+		item('Bring to front', 'front', 'Draw last, over everything else (Cmd/Ctrl+])');
+		item('Send to back', 'back', 'Draw first, under everything else (Cmd/Ctrl+[)');
+
+		this.orderButton = button;
+		this.orderMenu = menu;
+		this.doc.addEventListener('pointerdown', event => {
+			if (!menu.classList.contains('luatikz-ve-hidden')
+				&& event.target instanceof this.doc.defaultView!.Node
+				&& !menu.contains(event.target) && !button.contains(event.target)) {
+				this.toggleOrderMenu(false);
+			}
+		}, { signal: this.ac.signal, capture: true });
+	}
+
+	toggleOrderMenu(force?: boolean): void {
+		if (!this.orderMenu || !this.orderButton) {
+			return;
+		}
+		const open = force ?? this.orderMenu.classList.contains('luatikz-ve-hidden');
+		this.orderMenu.classList.toggle('luatikz-ve-hidden', !open);
+		this.orderButton.setAttribute('aria-expanded', String(open));
+		if (open) {
+			this.orderMenu.style.left = `${this.orderButton.offsetLeft}px`;
+		}
+	}
+
 	private buildShapeMenu(toolbar: HTMLElement, toolGroup: HTMLElement): void {
 		this.shapesButton = this.button(
 			toolGroup,
@@ -840,23 +1203,92 @@ export class VisualTikzEditor {
 		this.circuitMenu = this.el('div', 'luatikz-ve-shape-menu luatikz-ve-circuit-menu luatikz-ve-hidden', toolbar);
 		this.circuitMenu.setAttribute('role', 'menu');
 		this.circuitMenu.setAttribute('aria-label', 'Circuit components');
-		for (const spec of CIRCUIT_COMPONENTS) {
-			const item = this.el('button', 'luatikz-ve-shape-item', this.circuitMenu);
+
+		// A flat list of 200 components is a wall. Search comes first because
+		// it is how anyone who knows what they want gets there; the categories
+		// below are for browsing.
+		const search = this.el('div', 'luatikz-ve-circuit-search', this.circuitMenu);
+		this.circuitSearch = this.el('input', 'luatikz-ve-circuit-search-input', search);
+		this.circuitSearch.type = 'search';
+		this.circuitSearch.placeholder = 'Search components…';
+		this.circuitSearch.setAttribute('aria-label', 'Search circuit components');
+		this.circuitSearch.addEventListener('input', () => this.filterCircuitMenu(), { signal: this.ac.signal });
+		this.circuitSearch.addEventListener('keydown', event => {
+			if (event.key === 'Escape') {
+				// First Escape clears a query, a second closes the menu: losing
+				// the menu on the way to clearing a typo is the annoying one.
+				if (this.circuitSearch.value) {
+					this.circuitSearch.value = '';
+					this.filterCircuitMenu();
+				} else {
+					this.toggleCircuitMenu(false);
+					this.circuitButton.focus();
+				}
+				event.preventDefault();
+				event.stopPropagation();
+				return;
+			}
+			if (event.key === 'Enter') {
+				// Enter takes the first match, so a search is a two-step
+				// gesture: type a few letters, press Enter.
+				const first = [...this.circuitMenuItems.values()]
+					.find(item => !item.classList.contains('luatikz-ve-hidden'));
+				first?.click();
+				event.preventDefault();
+			}
+		}, { signal: this.ac.signal });
+
+		const list = this.el('div', 'luatikz-ve-circuit-list', this.circuitMenu);
+
+		this.circuitRecentsSection = this.el('div', 'luatikz-ve-circuit-section luatikz-ve-hidden', list);
+		this.el('div', 'luatikz-ve-circuit-heading', this.circuitRecentsSection).textContent = 'Recent';
+		const recentGrid = this.el('div', 'luatikz-ve-circuit-grid', this.circuitRecentsSection);
+
+		const addItem = (component: CircuitComponent, parent: HTMLElement): HTMLButtonElement => {
+			const item = this.el('button', 'luatikz-ve-shape-item', parent);
 			item.type = 'button';
 			item.setAttribute('role', 'menuitemradio');
 			item.setAttribute('aria-checked', 'false');
-			const icon = iconEl(this.doc, spec.icon);
+			const icon = iconEl(this.doc, `c-${component.id}`);
 			if (icon) {
 				item.appendChild(icon);
 			}
-			this.el('span', 'luatikz-ve-shape-item-label', item).textContent = spec.label;
-			item.title = spec.label;
-			item.dataset.component = spec.id;
+			this.el('span', 'luatikz-ve-shape-item-label', item).textContent = component.label;
+			// The circuitikz name is what ends up in the fence, and seeing it
+			// is how someone learns the key they can type next time.
+			item.title = `${component.label} — ${component.bipole ? `to[${component.bipole}]` : `node[${component.nodeShape}]`}`;
+			item.dataset.component = component.id;
 			item.addEventListener('click', () => {
-				this.circuitComponent = spec;
+				this.circuitComponent = component;
+				this.noteCircuitRecent(component.id);
 				this.setTool('circuit');
 			}, { signal: this.ac.signal });
-			this.circuitMenuItems.set(spec.id, item);
+			return item;
+		};
+
+		for (const category of CIRCUIT_CATEGORY_ORDER) {
+			const members = CIRCUIT_CATALOG.filter(component => component.category === category);
+			if (!members.length) {
+				continue;
+			}
+			const section = this.el('div', 'luatikz-ve-circuit-section', list);
+			this.el('div', 'luatikz-ve-circuit-heading', section).textContent =
+				CIRCUIT_CATEGORY_LABELS[category];
+			const grid = this.el('div', 'luatikz-ve-circuit-grid', section);
+			for (const component of members) {
+				this.circuitMenuItems.set(component.id, addItem(component, grid));
+			}
+			this.circuitSections.set(category, section);
+		}
+
+		// The recents row holds its own copies of the buttons: one element
+		// cannot sit in two places, and a recent is meant to stay reachable
+		// while a search narrows the sections below.
+		this.circuitRecentItems = new Map(
+			CIRCUIT_CATALOG.map(component => [component.id, addItem(component, recentGrid)]),
+		);
+		for (const item of this.circuitRecentItems.values()) {
+			item.classList.add('luatikz-ve-hidden');
 		}
 
 		// Any pointer press outside the menu and its button dismisses it.
@@ -881,6 +1313,127 @@ export class VisualTikzEditor {
 		if (open) {
 			this.toggleShapeMenu(false);
 			this.circuitMenu.style.left = `${this.circuitButton.offsetLeft}px`;
+			// Opening the menu puts the caret in the search box: with this many
+			// components, typing is the fastest way in, and it costs a browsing
+			// user nothing.
+			this.circuitSearch.focus();
+			this.circuitSearch.select();
+		}
+	}
+
+	/** Match text for one component: everything a search should look at. */
+	private circuitHaystack(component: CircuitComponent): string {
+		return [
+			component.label,
+			component.id,
+			component.bipole ?? component.nodeShape ?? '',
+			...(component.keywords ?? []),
+		].join(' ').toLowerCase();
+	}
+
+	/**
+	 * Narrow the menu to the search query. Every term has to match somewhere,
+	 * so "var cap" finds the variable capacitor without "varcap" having to be
+	 * one of its keywords.
+	 */
+	private filterCircuitMenu(): void {
+		const terms = this.circuitSearch.value.toLowerCase().split(/\s+/).filter(Boolean);
+		let shown = 0;
+		for (const component of CIRCUIT_CATALOG) {
+			const haystack = this.circuitHaystack(component);
+			const match = terms.every(term => haystack.includes(term));
+			this.circuitMenuItems.get(component.id)?.classList.toggle('luatikz-ve-hidden', !match);
+			if (match) {
+				shown++;
+			}
+		}
+		// A heading over nothing reads as a section with no components in it.
+		for (const [category, section] of this.circuitSections) {
+			const any = CIRCUIT_CATALOG.some(component => component.category === category
+				&& !this.circuitMenuItems.get(component.id)?.classList.contains('luatikz-ve-hidden'));
+			section.classList.toggle('luatikz-ve-hidden', !any);
+		}
+		// Recents are the browsing aid, not a search result: a query is already
+		// the user saying what they are looking for.
+		this.circuitRecentsSection.classList.toggle(
+			'luatikz-ve-hidden',
+			terms.length > 0 || !this.circuitRecents.length,
+		);
+		this.circuitMenu.classList.toggle('is-empty', shown === 0);
+	}
+
+	/**
+	 * Remember a component as recently used, most recent first.
+	 *
+	 * Persisted in `localStorage` rather than plugin settings: it is a UI
+	 * preference, not configuration — nobody wants it in a synced settings
+	 * file, and a vault that has never opened the editor should not carry the
+	 * key at all. Unreadable or corrupt storage just means no recents.
+	 */
+	private noteCircuitRecent(id: string): void {
+		this.circuitRecents = [id, ...this.circuitRecents.filter(other => other !== id)]
+			.slice(0, CIRCUIT_RECENTS_MAX);
+		this.saveCircuitRecents();
+		this.refreshCircuitRecents();
+	}
+
+	/** Paint the recents row from {@link circuitRecents}. */
+	private refreshCircuitRecents(): void {
+		for (const [other, item] of this.circuitRecentItems) {
+			const at = this.circuitRecents.indexOf(other);
+			item.classList.toggle('luatikz-ve-hidden', at === -1);
+			// Flex order puts them back in most-recent-first order without the
+			// DOM having to be reshuffled.
+			item.style.order = String(at);
+		}
+		this.circuitRecentsSection.classList.toggle(
+			'luatikz-ve-hidden',
+			!this.circuitRecents.length || this.circuitSearch.value.length > 0,
+		);
+	}
+
+	/** The window's localStorage, or null when it is unavailable. */
+	private storage(): Storage | null {
+		try {
+			return this.doc.defaultView?.localStorage ?? null;
+		} catch {
+			// Storage can throw outright when it is disabled by policy.
+			return null;
+		}
+	}
+
+	private loadCircuitRecents(): void {
+		const raw = (() => {
+			try {
+				return this.storage()?.getItem(CIRCUIT_RECENTS_KEY) ?? null;
+			} catch {
+				return null;
+			}
+		})();
+		if (!raw) {
+			return;
+		}
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (!Array.isArray(parsed)) {
+				return;
+			}
+			// Ids are validated against the catalog: a component renamed in a
+			// later version must not leave a dead button behind.
+			this.circuitRecents = parsed
+				.filter((id): id is string => typeof id === 'string'
+					&& this.circuitRecentItems.has(id))
+				.slice(0, CIRCUIT_RECENTS_MAX);
+		} catch {
+			// Corrupt value: start empty rather than refusing to open.
+		}
+	}
+
+	private saveCircuitRecents(): void {
+		try {
+			this.storage()?.setItem(CIRCUIT_RECENTS_KEY, JSON.stringify(this.circuitRecents));
+		} catch {
+			// Quota or private mode: recents stay session-only.
 		}
 	}
 
@@ -908,13 +1461,14 @@ export class VisualTikzEditor {
 		patternColor?: MiniColorControl;
 		width?: HTMLSelectElement;
 		dash?: HTMLSelectElement;
-		arrows?: HTMLSelectElement;
 		arrowTip?: HTMLSelectElement;
-		opacity?: HTMLInputElement;
+		strokeOpacity?: HTMLInputElement;
+		fillOpacity?: HTMLInputElement;
 		rounded?: HTMLInputElement;
 		nodeText?: HTMLInputElement;
 		sides?: HTMLInputElement;
 		smoothing?: HTMLInputElement;
+		snapShapes?: HTMLInputElement;
 	} = {};
 
 	private propsScopeEl: HTMLElement | null = null;
@@ -943,10 +1497,188 @@ export class VisualTikzEditor {
 	}
 
 	/**
-	 * A color row: a clear swatch (default/none), every base TikZ color as a
-	 * clickable swatch, a free `<input type=color>` for colors outside the
-	 * named set, and a shade slider mixing the picked color toward black or
-	 * white (`red!60`, `red!60!black`).
+	 * The inline color picker: a saturation/value square over a hue slider,
+	 * plus a hex field. Lives in the Style panel itself.
+	 *
+	 * It replaces an `<input type=color>`, which opened the operating
+	 * system's own color window — a modal panel on top of the editor, with
+	 * its own idea of where the colors are, and on mobile a full-screen
+	 * sheet. Picking a shade meant leaving the diagram. Everything here is
+	 * ordinary DOM: the square is three stacked CSS gradients over the hue,
+	 * so there is no canvas and nothing to repaint.
+	 *
+	 * The square and the slider report on release, not on every move: a
+	 * pointer drag would otherwise rewrite the fence a hundred times and
+	 * bury the undo history. The thumb, the preview well and the hex field
+	 * follow the pointer live, so the delay is invisible.
+	 */
+	private buildInlinePicker(
+		parent: HTMLElement,
+		label: string,
+		onPick: (hex: string) => void,
+	): InlinePicker {
+		const picker = this.el('div', 'luatikz-ve-colorpicker', parent);
+		const area = this.el('div', 'luatikz-ve-colorpicker-area', picker);
+		area.setAttribute('role', 'application');
+		area.setAttribute('aria-label', `${label}: saturation and brightness`);
+		area.tabIndex = 0;
+		const thumb = this.el('div', 'luatikz-ve-colorpicker-thumb', area);
+		const sliders = this.el('div', 'luatikz-ve-colorpicker-sliders', picker);
+		const hue = this.el('input', 'luatikz-ve-colorpicker-hue', sliders);
+		hue.type = 'range';
+		hue.min = '0';
+		hue.max = '359';
+		hue.step = '1';
+		hue.value = '0';
+		hue.setAttribute('aria-label', `${label}: hue`);
+		const hex = this.el('input', 'luatikz-ve-colorpicker-hex', sliders);
+		hex.type = 'text';
+		hex.spellcheck = false;
+		hex.placeholder = '#RRGGBB';
+		hex.setAttribute('aria-label', `${label}: hex value`);
+
+		let h = 0;
+		let s = 0;
+		let v = 0;
+
+		const currentHex = (): string => rgbToHex(hsvToRgb(h, s, v));
+
+		/** Thumb, square tint and hex field, without touching the source. */
+		const reflect = (): void => {
+			area.style.setProperty('--luatikz-picker-hue', rgbToHex(hsvToRgb(h, 1, 1)));
+			thumb.style.left = `${s * 100}%`;
+			thumb.style.top = `${(1 - v) * 100}%`;
+			thumb.style.setProperty('--luatikz-swatch', currentHex());
+			hue.value = String(Math.round(h));
+			hex.value = currentHex();
+		};
+		reflect();
+
+		const fromPoint = (event: PointerEvent): void => {
+			const box = area.getBoundingClientRect();
+			if (box.width <= 0 || box.height <= 0) {
+				return;
+			}
+			s = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+			v = 1 - Math.min(1, Math.max(0, (event.clientY - box.top) / box.height));
+			reflect();
+		};
+
+		let dragging = false;
+		area.addEventListener('pointerdown', event => {
+			dragging = true;
+			area.setPointerCapture?.(event.pointerId);
+			fromPoint(event);
+			event.preventDefault();
+		}, { signal: this.ac.signal });
+		area.addEventListener('pointermove', event => {
+			if (dragging) {
+				fromPoint(event);
+			}
+		}, { signal: this.ac.signal });
+		const endDrag = (event: PointerEvent): void => {
+			if (!dragging) {
+				return;
+			}
+			dragging = false;
+			area.releasePointerCapture?.(event.pointerId);
+			onPick(currentHex());
+		};
+		area.addEventListener('pointerup', endDrag, { signal: this.ac.signal });
+		area.addEventListener('pointercancel', endDrag, { signal: this.ac.signal });
+
+		// Keyboard: the square is a 2-D control, so the arrows move it in
+		// both axes. 2% a press, 10% with Shift.
+		area.addEventListener('keydown', event => {
+			const step = event.shiftKey ? 0.1 : 0.02;
+			const delta: Record<string, [number, number]> = {
+				ArrowLeft: [-step, 0], ArrowRight: [step, 0],
+				ArrowUp: [0, step], ArrowDown: [0, -step],
+			};
+			const move = delta[event.key];
+			if (!move) {
+				return;
+			}
+			event.preventDefault();
+			s = Math.min(1, Math.max(0, s + move[0]));
+			v = Math.min(1, Math.max(0, v + move[1]));
+			reflect();
+			onPick(currentHex());
+		}, { signal: this.ac.signal });
+
+		hue.addEventListener('input', () => {
+			h = Number.parseFloat(hue.value) || 0;
+			reflect();
+		}, { signal: this.ac.signal });
+		hue.addEventListener('change', () => {
+			h = Number.parseFloat(hue.value) || 0;
+			reflect();
+			onPick(currentHex());
+		}, { signal: this.ac.signal });
+
+		hex.addEventListener('change', () => {
+			const normalized = normalizeHex(hex.value);
+			if (!normalized) {
+				reflect();
+				return;
+			}
+			const hsv = rgbToHsv([
+				Number.parseInt(normalized.slice(0, 2), 16),
+				Number.parseInt(normalized.slice(2, 4), 16),
+				Number.parseInt(normalized.slice(4, 6), 16),
+			]);
+			// A gray has no hue of its own; keep the slider where it was so
+			// the square stays in the hue the user was working in.
+			h = hsv.s > 0 ? hsv.h : h;
+			s = hsv.s;
+			v = hsv.v;
+			reflect();
+			onPick(currentHex());
+		}, { signal: this.ac.signal });
+
+		return {
+			set: value => {
+				const normalized = value === null ? null : normalizeHex(value);
+				if (!normalized) {
+					return;
+				}
+				const hsv = rgbToHsv([
+					Number.parseInt(normalized.slice(0, 2), 16),
+					Number.parseInt(normalized.slice(2, 4), 16),
+					Number.parseInt(normalized.slice(4, 6), 16),
+				]);
+				h = hsv.s > 0 ? hsv.h : h;
+				s = hsv.s;
+				v = hsv.v;
+				reflect();
+			},
+			setActive: active => {
+				picker.classList.toggle('is-active', active);
+			},
+			setDisabled: disabled => {
+				picker.classList.toggle('is-disabled', disabled);
+				hue.disabled = disabled;
+				hex.disabled = disabled;
+				area.tabIndex = disabled ? -1 : 0;
+			},
+		};
+	}
+
+	/**
+	 * A color row: the inline picker, then sixteen swatches in two rows of
+	 * eight, then the colors this fence already declares.
+	 *
+	 * The swatch rows are {@link SWATCH_ROWS} — eight base xcolor names and
+	 * the eight-entry Okabe-Ito set, chosen so no two entries collide under
+	 * the common forms of color blindness. Palette colors are written as
+	 * `\definecolor` names, which the commit path declares in the fence.
+	 *
+	 * The "in this diagram" band holds every color the fence declares that
+	 * is not already a swatch, so a second object can reuse the first one's
+	 * color by eye.
+	 *
+	 * A shade slider sits under the row, mixing the picked color toward
+	 * black or white (`red!60`, `red!60!black`).
 	 */
 	private propsColorRow(
 		parent: HTMLElement,
@@ -956,11 +1688,10 @@ export class VisualTikzEditor {
 		options: { noneLabel?: string } = {},
 	): ColorControl {
 		const row = this.el('div', 'luatikz-ve-props-row luatikz-ve-props-colorrow', parent);
-		this.el('span', 'luatikz-ve-props-label', row).textContent = label;
-		const grid = this.el('div', 'luatikz-ve-swatches', row);
-		const swatches = new Map<string, HTMLButtonElement>();
+		const head = this.el('div', 'luatikz-ve-colorhead', row);
+		this.el('span', 'luatikz-ve-props-label', head).textContent = label;
 
-		const clearBtn = this.el('button', 'luatikz-ve-swatch luatikz-ve-swatch-clear', grid);
+		const clearBtn = this.el('button', 'luatikz-ve-swatch luatikz-ve-swatch-clear', head);
 		clearBtn.type = 'button';
 		clearBtn.title = clearLabel;
 		clearBtn.setAttribute('aria-label', `${label}: ${clearLabel}`);
@@ -970,22 +1701,38 @@ export class VisualTikzEditor {
 		// the TikZ default (black).
 		let noneBtn: HTMLButtonElement | null = null;
 		if (options.noneLabel) {
-			noneBtn = this.el('button', 'luatikz-ve-swatch luatikz-ve-swatch-none', grid);
+			noneBtn = this.el('button', 'luatikz-ve-swatch luatikz-ve-swatch-none', head);
 			noneBtn.type = 'button';
 			noneBtn.title = options.noneLabel;
 			noneBtn.setAttribute('aria-label', `${label}: ${options.noneLabel}`);
 		}
 
-		const custom = this.el('input', 'luatikz-ve-swatch-custom', grid);
-		custom.type = 'color';
-		custom.title = 'Custom color';
-		custom.setAttribute('aria-label', `${label}: custom color`);
+		const swatches = new Map<string, HTMLButtonElement>();
 
 		// The picked base color and the shade applied on top of it. Slider
 		// moves re-derive the expression from the stored base, so repeated
 		// adjustments never stack mixes onto mixes.
 		let base: string | null = null;
 		let shade = 0;
+
+		const emit = () => {
+			onChange(base === null ? null : applyColorShade(base, shade));
+		};
+
+		const picker = this.buildInlinePicker(row, label, hex => {
+			const color = hexToTikzColor(hex);
+			if (!color) {
+				return;
+			}
+			base = color;
+			setActive(swatches.has(color) ? color : '__custom__');
+			emit();
+		});
+
+		const bands = this.el('div', 'luatikz-ve-swatch-bands', row);
+		const grid = this.el('div', 'luatikz-ve-swatches luatikz-ve-swatches-palette', bands);
+		grid.setAttribute('role', 'group');
+		grid.setAttribute('aria-label', `${label}: palette`);
 
 		const shadeRow = this.el('div', 'luatikz-ve-props-row luatikz-ve-props-shaderow', parent);
 		this.el('span', 'luatikz-ve-props-label', shadeRow).textContent = 'Shade';
@@ -1004,11 +1751,7 @@ export class VisualTikzEditor {
 			for (const [name, btn] of swatches) {
 				btn.classList.toggle('is-active', active === name);
 			}
-			custom.classList.toggle('is-active', active === '__custom__');
-		};
-
-		const emit = () => {
-			onChange(base === null ? null : applyColorShade(base, shade));
+			picker.setActive(active === '__custom__');
 		};
 
 		clearBtn.addEventListener('click', () => {
@@ -1027,32 +1770,70 @@ export class VisualTikzEditor {
 			onChange('none');
 		}, { signal: this.ac.signal });
 
-		for (const name of TIKZ_COLOR_NAMES) {
-			const btn = this.el('button', 'luatikz-ve-swatch', grid);
+		// One factory for both bands: every swatch registers in the same
+		// `swatches` map, so active-state sync, `set` and `setDisabled` treat
+		// a document color exactly like a palette one.
+		const addSwatch = (
+			into: HTMLElement,
+			name: string,
+			hex: string,
+			title: string,
+			extraClass = '',
+		): HTMLButtonElement => {
+			const btn = this.el('button', `luatikz-ve-swatch${extraClass ? ` ${extraClass}` : ''}`, into);
 			btn.type = 'button';
-			btn.title = name;
+			btn.title = title;
 			btn.dataset.color = name;
-			btn.setAttribute('aria-label', `${label}: ${name}`);
-			const rgb = XCOLOR_RGB[name];
-			btn.style.setProperty('--luatikz-swatch', rgbToHex(rgb));
+			btn.dataset.hex = hex;
+			btn.setAttribute('aria-label', `${label}: ${title}`);
+			btn.style.setProperty('--luatikz-swatch', hex);
 			btn.addEventListener('click', () => {
 				base = name;
 				setActive(name);
+				picker.set(hex);
 				emit();
 			}, { signal: this.ac.signal });
 			swatches.set(name, btn);
-			grid.appendChild(btn);
+			return btn;
+		};
+
+		for (const swatch of SWATCH_ROWS) {
+			addSwatch(grid, swatch.name, swatch.hex, swatch.title);
 		}
-		// Keep the custom input as the last cell of the grid.
-		grid.appendChild(custom);
-		custom.addEventListener('change', () => {
-			const color = hexToTikzColor(custom.value);
-			if (color) {
-				base = color;
-				setActive(swatches.has(color) ? color : '__custom__');
-				emit();
+
+		// Colors the fence already declares that are not a swatch above.
+		// Rebuilt on every panel sync, because the set changes as the user
+		// edits — including declarations typed by hand in the source panel.
+		const diagramGrid = this.el('div', 'luatikz-ve-swatches luatikz-ve-swatches-diagram', bands);
+		diagramGrid.setAttribute('role', 'group');
+		diagramGrid.setAttribute('aria-label', `${label}: colors used in this diagram`);
+		const diagramSwatches = new Set<string>();
+		const refreshDiagramBand = (): void => {
+			const entries = documentColorEntries()
+				.filter(entry => diagramSwatches.has(entry.name) || !swatches.has(entry.name));
+			const wanted = entries.map(entry => entry.name).join('\u0000');
+			if (wanted === diagramGrid.dataset.names) {
+				return;
 			}
-		}, { signal: this.ac.signal });
+			diagramGrid.dataset.names = wanted;
+			for (const name of diagramSwatches) {
+				swatches.delete(name);
+			}
+			diagramSwatches.clear();
+			diagramGrid.textContent = '';
+			diagramGrid.classList.toggle('is-empty', entries.length === 0);
+			for (const entry of entries) {
+				addSwatch(
+					diagramGrid,
+					entry.name,
+					rgbToHex(entry.rgb),
+					`${entry.name} (in this diagram)`,
+					'luatikz-ve-swatch-diagram',
+				);
+				diagramSwatches.add(entry.name);
+			}
+		};
+		refreshDiagramBand();
 
 		slider.addEventListener('change', () => {
 			const value = Number.parseFloat(slider.value);
@@ -1064,6 +1845,7 @@ export class VisualTikzEditor {
 
 		return {
 			set: value => {
+				refreshDiagramBand();
 				if (!value || (value === 'none' && noneBtn)) {
 					base = null;
 					shade = 0;
@@ -1075,22 +1857,16 @@ export class VisualTikzEditor {
 				base = split.base;
 				shade = split.shade;
 				slider.value = String(split.shade);
-				if (swatches.has(split.base)) {
-					setActive(split.base);
-					return;
-				}
-				const rgb = tikzColorToRgb(value);
+				const rgb = tikzColorToRgb(split.base) ?? tikzColorToRgb(value);
 				if (rgb) {
-					custom.value = rgbToHex(rgb);
-					setActive('__custom__');
-				} else {
-					setActive(null);
+					picker.set(rgbToHex(rgb));
 				}
+				setActive(swatches.has(split.base) ? split.base : rgb ? '__custom__' : null);
 			},
 			setDisabled: disabled => {
 				clearBtn.disabled = disabled;
-				custom.disabled = disabled;
 				slider.disabled = disabled;
+				picker.setDisabled(disabled);
 				if (noneBtn) {
 					noneBtn.disabled = disabled;
 				}
@@ -1102,8 +1878,20 @@ export class VisualTikzEditor {
 	}
 
 	/**
-	 * A compact color row (one `<input type=color>` plus an optional clear
-	 * button) for secondary colors: gradient endpoints and pattern color.
+	 * A compact color row for the secondary colors — gradient endpoints and
+	 * pattern color: an `<input type=color>`, an optional clear button, and
+	 * the same palette as the Stroke/Fill rows in a single compact strip.
+	 *
+	 * The palette is here too because the Style panel should offer one set of
+	 * colors, not two: picking a gradient endpoint used to drop you into the
+	 * OS color wheel with no way to reach the palette entry you had just used
+	 * for the stroke. The basic-xcolor and "in this diagram" bands are left
+	 * out deliberately — three full three-band grids would dominate the panel,
+	 * and the free input still reaches any color at all.
+	 *
+	 * A `div`, not a `label`: a `<label>` wrapping the color input means every
+	 * click inside it opens the OS picker, which would make the palette
+	 * swatches unusable.
 	 */
 	private propsMiniColor(
 		parent: HTMLElement,
@@ -1112,11 +1900,16 @@ export class VisualTikzEditor {
 		initial: string | null,
 		onChange: () => void,
 	): MiniColorControl {
-		const row = this.el('label', 'luatikz-ve-props-row luatikz-ve-props-minicolor', parent);
-		this.el('span', 'luatikz-ve-props-label', row).textContent = label;
+		const row = this.el('div', 'luatikz-ve-props-row luatikz-ve-props-minicolor', parent);
+		const labelEl = this.el('label', 'luatikz-ve-props-label', row);
+		labelEl.textContent = label;
 		const input = this.el('input', 'luatikz-ve-swatch-custom', row);
 		input.type = 'color';
 		input.setAttribute('aria-label', label);
+		const inputId = `luatikz-ve-mini-${label.replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase()}`;
+		input.id = inputId;
+		labelEl.htmlFor = inputId;
+		let paletteButtons: HTMLButtonElement[] = [];
 		let value: string | null = initial;
 		const reflect = () => {
 			const rgb = value !== null ? tikzColorToRgb(value) : null;
@@ -1124,6 +1917,9 @@ export class VisualTikzEditor {
 				input.value = rgbToHex(rgb);
 			}
 			row.classList.toggle('is-clear', value === null);
+			for (const btn of paletteButtons) {
+				btn.classList.toggle('is-active', btn.dataset.color === value);
+			}
 		};
 		reflect();
 		input.addEventListener('change', () => {
@@ -1148,6 +1944,26 @@ export class VisualTikzEditor {
 				onChange();
 			}, { signal: this.ac.signal });
 		}
+		const strip = this.el('div', 'luatikz-ve-swatches luatikz-ve-swatches-mini', row);
+		strip.setAttribute('role', 'group');
+		strip.setAttribute('aria-label', `${label}: palette`);
+		paletteButtons = DIAGRAM_PALETTE.map(color => {
+			const btn = this.el('button', 'luatikz-ve-swatch', strip);
+			btn.type = 'button';
+			btn.title = color.label;
+			btn.dataset.color = color.tex;
+			btn.setAttribute('aria-label', `${label}: ${color.label}`);
+			btn.style.setProperty('--luatikz-swatch', `#${color.hex}`);
+			btn.addEventListener('click', event => {
+				event.preventDefault();
+				value = color.tex;
+				reflect();
+				onChange();
+			}, { signal: this.ac.signal });
+			return btn;
+		});
+		reflect();
+
 		return {
 			row,
 			get: () => value,
@@ -1160,6 +1976,9 @@ export class VisualTikzEditor {
 				if (clearBtn) {
 					clearBtn.disabled = disabled;
 				}
+				for (const btn of paletteButtons) {
+					btn.disabled = disabled;
+				}
 			},
 		};
 	}
@@ -1169,11 +1988,40 @@ export class VisualTikzEditor {
 		this.el('div', 'luatikz-ve-props-title', panel).textContent = 'Style';
 		this.propsScopeEl = this.el('div', 'luatikz-ve-props-scope', panel);
 
+		// Two sliders, not one: an outline and an interior are routinely
+		// wanted at different opacities (a translucent fill under a solid
+		// border is the common case), and TikZ has had the separate keys all
+		// along. Each one sits directly under the color it fades, below that
+		// color's Shade slider — grouped with its color rather than parked
+		// among the line options, where "Stroke opacity" and "Fill opacity"
+		// read as two more selects.
+		const opacitySlider = (label: string, apply: (value: number) => void) => {
+			const row = this.el('label', 'luatikz-ve-props-row luatikz-ve-props-opacityrow', panel);
+			// "Opacity" on screen, under the color it belongs to; the full
+			// name is still what a screen reader announces.
+			this.el('span', 'luatikz-ve-props-label', row).textContent = 'Opacity';
+			const input = this.el('input', 'luatikz-ve-props-opacity', row);
+			input.setAttribute('aria-label', label);
+			input.type = 'range';
+			input.min = '0';
+			input.max = '1';
+			input.step = '0.05';
+			input.value = '1';
+			input.addEventListener('change', () => {
+				apply(Number.parseFloat(input.value));
+			}, { signal: this.ac.signal });
+			return input;
+		};
+
 		this.propsControls.stroke = this.propsColorRow(panel, 'Stroke', 'Default (black)',
 			value => this.applyStyle({ strokeColor: value }),
 			{ noneLabel: 'None — no outline' });
+		this.propsControls.strokeOpacity = opacitySlider('Stroke opacity',
+			value => this.applyStyle({ strokeOpacity: value }));
 		this.propsControls.fill = this.propsColorRow(panel, 'Fill', 'None',
 			value => this.applyStyle({ fillColor: value }));
+		this.propsControls.fillOpacity = opacitySlider('Fill opacity',
+			value => this.applyStyle({ fillOpacity: value }));
 
 		this.propsControls.fillStyle = this.propsSelect(panel, 'Fill style', [
 			['solid', 'Solid'],
@@ -1225,9 +2073,10 @@ export class VisualTikzEditor {
 		this.propsControls.dash = this.propsSelect(panel, 'Dash', [
 			['solid', 'Solid'], ['dashed', 'Dashed'], ['dotted', 'Dotted'],
 		], value => this.applyStyle({ dash: value as StyleEdit['dash'] }));
-		this.propsControls.arrows = this.propsSelect(panel, 'Arrows', [
-			['', 'None'], ['->', 'End →'], ['<-', 'Start ←'], ['<->', 'Both ↔'],
-		], value => this.applyStyle({ arrows: value as StyleEdit['arrows'] }));
+		// No "Arrows" select: which ends carry a head is what the Line and
+		// Arrow tools are for, and a sticky value here was inherited by
+		// everything drawn afterwards — including circuit components, which
+		// came out with an arrowhead on one lead.
 		this.propsControls.arrowTip = this.propsSelect(
 			panel,
 			'Arrow tip',
@@ -1237,19 +2086,6 @@ export class VisualTikzEditor {
 				arrowTip: value === 'default' ? null : value as ArrowTipKind,
 			}),
 		);
-
-		const opacityRow = this.el('label', 'luatikz-ve-props-row', panel);
-		this.el('span', 'luatikz-ve-props-label', opacityRow).textContent = 'Opacity';
-		const opacity = this.el('input', 'luatikz-ve-props-opacity', opacityRow);
-		opacity.type = 'range';
-		opacity.min = '0.1';
-		opacity.max = '1';
-		opacity.step = '0.1';
-		opacity.value = '1';
-		opacity.addEventListener('change', () => {
-			this.applyStyle({ opacity: Number.parseFloat(opacity.value) });
-		}, { signal: this.ac.signal });
-		this.propsControls.opacity = opacity;
 
 		const roundedRow = this.el('label', 'luatikz-ve-props-row', panel);
 		const rounded = this.el('input', undefined, roundedRow);
@@ -1298,6 +2134,19 @@ export class VisualTikzEditor {
 			}
 		}, { signal: this.ac.signal });
 		this.propsControls.smoothing = smoothing;
+
+		const snapRow = this.el('label', 'luatikz-ve-props-row', panel);
+		const snapShapes = this.el('input', undefined, snapRow);
+		snapShapes.type = 'checkbox';
+		snapShapes.checked = this.snapFreehandShapes;
+		this.el('span', 'luatikz-ve-props-label', snapRow).textContent = 'Snap to shapes';
+		snapRow.title = 'Turn a released freehand stroke into a clean line, '
+			+ 'rectangle, circle or polygon when it clearly is one.';
+		snapShapes.addEventListener('change', () => {
+			this.snapFreehandShapes = snapShapes.checked;
+		}, { signal: this.ac.signal });
+		this.propsControls.snapShapes = snapShapes;
+
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -1583,6 +2432,7 @@ export class VisualTikzEditor {
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		this.ac.abort();
+		clearDocumentColors();
 		this.root.remove();
 	}
 
@@ -1626,6 +2476,11 @@ export class VisualTikzEditor {
 	}
 
 	private rebuildFromScene(): void {
+		// Every path that replaces `this.scene` lands here, so this is the one
+		// place the color resolver needs to learn the fence's \definecolor
+		// names — without them a palette color previews as the fallback text
+		// color on the canvas while compiling correctly.
+		setDocumentColorSource(this.scene.source);
 		this.geometries = resolveSceneGeometry(this.scene);
 		this.ghosts = resolveLockedGhosts(this.scene);
 		// Fold ghost primitives into locked geometries so hit testing, fit,
@@ -1941,11 +2796,13 @@ export class VisualTikzEditor {
 	 * center). Null when the Select tool is inactive or nothing rotatable is
 	 * selected.
 	 */
-	private rotateHandleInfo(): { grip: TikzCoordinate; pivot: TikzCoordinate } | null {
+	private rotateHandleInfo(
+		geometries: readonly ObjectGeometry[] = this.selectedGeometries(),
+	): { grip: TikzCoordinate; pivot: TikzCoordinate } | null {
 		if (this.tool !== 'select') {
 			return null;
 		}
-		const selected = this.selectedGeometries()
+		const selected = geometries
 			.filter(geometry => geometry.object.type !== 'locked' && geometry.bounds);
 		if (!selected.length) {
 			return null;
@@ -1996,6 +2853,23 @@ export class VisualTikzEditor {
 		if (this.clickDraft) {
 			const { points, hover } = this.clickDraft;
 			const all = hover ? [...points, hover] : points;
+			if (this.clickDraft.tool === 'arc-line' || this.clickDraft.tool === 'arc-arrow') {
+				// One click: the chord follows the pointer. Two: the curve
+				// itself does, bending through wherever the pointer is — so
+				// the arc is visible before it is committed, not after.
+				const [start, end] = points;
+				if (end) {
+					primitives.push(hover
+						? bendPrimitive(start, end, clampBend(bendThroughPoint(start, end, hover)))
+						: { kind: 'segment', a: start, b: end });
+				} else if (hover) {
+					primitives.push({ kind: 'segment', a: start, b: hover });
+				}
+				for (const point of points) {
+					primitives.push({ kind: 'circle', center: point, rx: 0.05, ry: 0.05 });
+				}
+				return primitives;
+			}
 			if (this.clickDraft.tool === 'path') {
 				for (let index = 1; index < all.length; index++) {
 					primitives.push({ kind: 'segment', a: all[index - 1], b: all[index] });
@@ -2036,12 +2910,14 @@ export class VisualTikzEditor {
 		}
 		if (gesture.kind === 'shape') {
 			const { tool, start } = gesture;
-			const current = gesture.shift && (tool === 'line' || tool === 'arrow')
+			const current = gesture.shift
+				&& (tool === 'line' || tool === 'arrow' || tool === 'double-arrow')
 				? axisConstrain(gesture.current, start)
 				: gesture.current;
 			switch (tool) {
 				case 'line':
 				case 'arrow':
+				case 'double-arrow':
 					primitives.push({ kind: 'segment', a: start, b: current });
 					break;
 				case 'rect':
@@ -2049,6 +2925,14 @@ export class VisualTikzEditor {
 				case 'grid-path':
 					primitives.push({ kind: 'rect', a: start, b: current });
 					break;
+				case 'axes': {
+					const axes = axesEndpoints(start, current);
+					if (axes) {
+						primitives.push({ kind: 'segment', a: axes.x.from, b: axes.x.to });
+						primitives.push({ kind: 'segment', a: axes.y.from, b: axes.y.to });
+					}
+					break;
+				}
 				case 'circle': {
 					const radius = Math.hypot(current.x - start.x, current.y - start.y);
 					primitives.push({ kind: 'circle', center: start, rx: radius, ry: radius });
@@ -2110,9 +2994,42 @@ export class VisualTikzEditor {
 		return primitives;
 	}
 
+	/**
+	 * The point a gesture is currently about to commit, if any.
+	 *
+	 * Only interesting for its anchor: the position is already drawn by the
+	 * draft itself.
+	 */
+	private livePoint(): AnchoredPoint | null {
+		const gesture = this.gesture;
+		if (gesture && (gesture.kind === 'handle' || gesture.kind === 'shape')) {
+			return gesture.current;
+		}
+		if (this.clickDraft?.hover) {
+			return this.clickDraft.hover;
+		}
+		return this.tool === 'circuit' ? this.circuitHover : null;
+	}
+
+	/**
+	 * A ring on the terminal a gesture is about to attach to.
+	 *
+	 * Landing on a pin and landing a hair off it look identical otherwise —
+	 * both draw a wire ending in the same place — and the difference only
+	 * shows up later, when the component is moved and one of them follows.
+	 */
+	private pinIndicatorPrimitives(): ScenePrimitive[] {
+		const live = this.livePoint();
+		if (!live?.ref) {
+			return [];
+		}
+		const radius = this.pxToCm(7);
+		return [{ kind: 'circle', center: { x: live.x, y: live.y }, rx: radius, ry: radius }];
+	}
+
 	private renderDraft(context: RenderContext): void {
 		this.layerDraft.textContent = '';
-		const primitives = this.draftPrimitives();
+		const primitives = [...this.draftPrimitives(), ...this.pinIndicatorPrimitives()];
 		if (!primitives.length) {
 			return;
 		}
@@ -2153,7 +3070,7 @@ export class VisualTikzEditor {
 	/* ---------------------------------------------------------------------- */
 
 	setTool(tool: EditorToolId): void {
-		if (this.clickDraft && tool !== this.clickDraft.tool) {
+		if (this.clickDraft && (tool as string) !== this.clickDraft.tool) {
 			this.cancelClickDraft();
 		}
 		this.tool = tool;
@@ -2163,6 +3080,29 @@ export class VisualTikzEditor {
 			btn.classList.toggle('is-active', active);
 			btn.setAttribute('aria-pressed', String(active));
 		}
+		for (const [, group] of this.toolGroups) {
+			const member = group.spec.members.find(spec => spec.tool === tool);
+			group.button.classList.toggle('is-active', !!member);
+			group.button.setAttribute('aria-pressed', String(!!member));
+			// The button adopts the active member's icon, so the row shows
+			// which variant is armed without opening the menu.
+			const name = member ? member.icon : group.spec.icon;
+			if (name !== group.iconName) {
+				group.iconName = name;
+				group.button.querySelector('svg')?.remove();
+				const icon = iconEl(this.doc, name);
+				if (icon) {
+					group.button.insertBefore(icon, group.button.firstChild);
+				}
+			}
+			for (const [id, item] of group.items) {
+				const active = id === tool;
+				item.classList.toggle('is-active', active);
+				item.setAttribute('aria-checked', String(active));
+			}
+			this.toggleToolGroupMenu(group.spec.id, false);
+		}
+
 		const shapeSpec = SHAPE_TOOL_BUTTONS.find(spec => spec.tool === tool);
 		this.shapesButton.classList.toggle('is-active', !!shapeSpec);
 		this.shapesButton.setAttribute('aria-pressed', String(!!shapeSpec));
@@ -2187,7 +3127,7 @@ export class VisualTikzEditor {
 		const isCircuit = tool === 'circuit';
 		this.circuitButton.classList.toggle('is-active', isCircuit);
 		this.circuitButton.setAttribute('aria-pressed', String(isCircuit));
-		const circuitIcon: EditorIconName = isCircuit ? this.circuitComponent.icon : 'circuit';
+		const circuitIcon: EditorIconName = isCircuit ? `c-${this.circuitComponent.id}` : 'circuit';
 		if (circuitIcon !== this.circuitButtonIconName) {
 			this.circuitButtonIconName = circuitIcon;
 			this.circuitButton.querySelector('svg')?.remove();
@@ -2196,10 +3136,12 @@ export class VisualTikzEditor {
 				this.circuitButton.insertBefore(icon, this.circuitButton.firstChild);
 			}
 		}
-		for (const [id, item] of this.circuitMenuItems) {
-			const active = isCircuit && id === this.circuitComponent.id;
-			item.classList.toggle('is-active', active);
-			item.setAttribute('aria-checked', String(active));
+		for (const items of [this.circuitMenuItems, this.circuitRecentItems]) {
+			for (const [id, item] of items) {
+				const active = isCircuit && id === this.circuitComponent.id;
+				item.classList.toggle('is-active', active);
+				item.setAttribute('aria-checked', String(active));
+			}
 		}
 		this.toggleCircuitMenu(false);
 
@@ -2222,18 +3164,61 @@ export class VisualTikzEditor {
 		this.requestRender();
 	}
 
+	/**
+	 * Move the selection one object forward or back in source order, panning
+	 * the view to it.
+	 *
+	 * Returns false at the ends of the list, where the caller must let Tab
+	 * fall through to the normal focus order — a canvas that swallows Tab in
+	 * both directions traps the keyboard, which is worse than having no
+	 * keyboard selection at all. Multi-selections restart from one end: there
+	 * is no sensible "next" from several at once.
+	 */
+	private cycleSelection(direction: 1 | -1): boolean {
+		const objects = this.scene.objects;
+		if (!objects.length) {
+			return false;
+		}
+		const from = this.selection.size === 1
+			? objects.findIndex(object => this.selection.has(object.id))
+			: -1;
+		const next = from === -1
+			? (direction === 1 ? 0 : objects.length - 1)
+			: from + direction;
+		if (next < 0 || next >= objects.length) {
+			return false;
+		}
+		const object = objects[next];
+		this.setSelection([object.id]);
+		const bounds = this.geometries
+			.find(geometry => geometry.object.id === object.id)?.bounds;
+		if (bounds) {
+			this.viewBox = revealViewBox(this.viewBox, bounds);
+			this.dirtyView = true;
+			this.requestRender();
+		}
+		this.announce(`${this.objectLabel(
+			this.scene.source.slice(object.span.from, object.span.to),
+		)} — ${next + 1} of ${objects.length}.`);
+		return true;
+	}
+
 	private updatePropsFromSelection(): void {
 		const controls = this.propsControls;
 		const selected = this.selectedGeometries();
 		const editable = selected.filter(geometry => geometry.object.type !== 'locked');
 		const lockedOnly = selected.length > 0 && editable.length === 0;
 
+		// Nothing is said about an empty selection: the panel is then the
+		// defaults for the next object, which is what it looks like, and a
+		// line of explanation sat above the colors on every single open.
 		if (this.propsScopeEl) {
 			this.propsScopeEl.textContent = selected.length === 0
-				? 'No selection — sets the style for new objects.'
+				? ''
 				: lockedOnly
 					? 'Source-only statement — style it in the Source panel.'
 					: `Editing ${editable.length} selected object${editable.length === 1 ? '' : 's'}.`;
+			this.propsScopeEl.classList.toggle('luatikz-ve-hidden', selected.length === 0);
 		}
 		controls.stroke?.setDisabled(lockedOnly);
 		controls.fill?.setDisabled(lockedOnly);
@@ -2241,9 +3226,10 @@ export class VisualTikzEditor {
 		controls.shadeTo?.setDisabled(lockedOnly);
 		controls.patternColor?.setDisabled(lockedOnly);
 		for (const control of [
-			controls.width, controls.dash, controls.arrows, controls.arrowTip,
+			controls.width, controls.dash, controls.arrowTip,
 			controls.fillStyle, controls.shadeAngle, controls.patternName,
-			controls.opacity, controls.rounded, controls.nodeText,
+			controls.strokeOpacity, controls.fillOpacity,
+			controls.rounded, controls.nodeText,
 		]) {
 			if (control) {
 				control.disabled = lockedOnly;
@@ -2253,8 +3239,15 @@ export class VisualTikzEditor {
 		const first = editable[0]?.object;
 		// With a selection the panel mirrors its first editable object; with
 		// none it mirrors the defaults that edits would change.
+		// A `\shade`/`\shadedraw`/`\pattern` statement says what it fills with
+		// in its command name, so the panel has to read that too — otherwise
+		// it would show "Solid" for a gradient and quietly flatten it on the
+		// next edit.
 		const style = first && first.type !== 'locked'
-			? parseOptionStyle(first.options)
+			? {
+				...commandImpliedStyle(first.type === 'path' ? first.command : null),
+				...parseOptionStyle(first.options),
+			}
 			: selected.length ? {} : { ...this.styleDefaults };
 		controls.stroke?.set(style.strokeColor ?? null);
 		controls.fill?.set(style.fillColor ?? null);
@@ -2285,14 +3278,16 @@ export class VisualTikzEditor {
 		if (controls.dash) {
 			controls.dash.value = style.dash ?? 'solid';
 		}
-		if (controls.arrows) {
-			controls.arrows.value = style.arrows ?? '';
-		}
 		if (controls.arrowTip) {
 			controls.arrowTip.value = style.arrowTip ?? 'default';
 		}
-		if (controls.opacity) {
-			controls.opacity.value = String(style.opacity ?? 1);
+		// A statement written with the combined `opacity=` shows that value in
+		// both sliders; the specific keys win where they are present.
+		if (controls.strokeOpacity) {
+			controls.strokeOpacity.value = String(style.strokeOpacity ?? style.opacity ?? 1);
+		}
+		if (controls.fillOpacity) {
+			controls.fillOpacity.value = String(style.fillOpacity ?? style.opacity ?? 1);
 		}
 		if (controls.rounded) {
 			controls.rounded.checked = !!style.roundedCorners;
@@ -2324,8 +3319,14 @@ export class VisualTikzEditor {
 		const controls = this.propsControls;
 		const mode = controls.fillStyle?.value ?? 'solid';
 		this.updateFillStyleRows(mode);
+		// `\shade`, `\shadedraw` and `\pattern` carry the fill action in the
+		// command, so changing the fill style changes the command with it.
+		const retarget = (want: 'solid' | 'shading' | 'pattern') =>
+			(object: SceneObject) => object.type === 'path'
+				? fillModeCommand(object.command, want)
+				: null;
 		if (mode === 'solid') {
-			this.applyStyle({ shading: null, pattern: null });
+			this.applyStyle({ shading: null, pattern: null }, retarget('solid'));
 			return;
 		}
 		if (mode === 'pattern') {
@@ -2334,7 +3335,7 @@ export class VisualTikzEditor {
 			this.applyStyle({
 				pattern: { name, ...(color ? { color } : {}) },
 				shading: null,
-			});
+			}, retarget('pattern'));
 			return;
 		}
 		const angleValue = Number.parseFloat(controls.shadeAngle?.value ?? '0');
@@ -2347,165 +3348,7 @@ export class VisualTikzEditor {
 				...(angle !== undefined ? { angle } : {}),
 			},
 			pattern: null,
-		});
-	}
-
-	/* ---------------------------------------------------------------------- */
-	/* painter tool                                                            */
-	/* ---------------------------------------------------------------------- */
-
-	/** Fill style the painter applies: the panel's current fill defaults. */
-	private paintStyleEdit(): StyleEdit {
-		const defaults = this.styleDefaults;
-		if (defaults.pattern) {
-			return {
-				pattern: { ...defaults.pattern },
-				...(defaults.fillColor ? { fillColor: defaults.fillColor } : {}),
-			};
-		}
-		if (defaults.shading) {
-			return { shading: { ...defaults.shading } };
-		}
-		const strokeFallback = defaults.strokeColor !== 'none' ? defaults.strokeColor : undefined;
-		return { fillColor: defaults.fillColor ?? strokeFallback ?? 'black' };
-	}
-
-	/**
-	 * True when the flooded region is (nearly) exactly the object's own closed
-	 * interior, measured as intersection-over-union on the flood grid. The
-	 * paint then becomes a style edit on that object instead of a traced path.
-	 */
-	private regionMatchesObject(region: FloodFillRegion, geometry: ObjectGeometry): boolean {
-		const bounds = geometry.bounds;
-		if (!bounds) {
-			return false;
-		}
-		const { grid } = region;
-		const cell = grid.cellCm;
-		const minI = Math.max(0,
-			Math.floor((Math.min(bounds.minX, region.bounds.minX) - grid.originX) / cell) - 1);
-		const maxI = Math.min(grid.cols - 1,
-			Math.ceil((Math.max(bounds.maxX, region.bounds.maxX) - grid.originX) / cell) + 1);
-		const minJ = Math.max(0,
-			Math.floor((Math.min(bounds.minY, region.bounds.minY) - grid.originY) / cell) - 1);
-		const maxJ = Math.min(grid.rows - 1,
-			Math.ceil((Math.max(bounds.maxY, region.bounds.maxY) - grid.originY) / cell) + 1);
-		let intersection = 0;
-		let union = 0;
-		for (let j = minJ; j <= maxJ; j++) {
-			for (let i = minI; i <= maxI; i++) {
-				const inRegion = grid.filled[j * grid.cols + i] === 1;
-				const inObject = pointInsideGeometry({
-					x: grid.originX + (i + 0.5) * cell,
-					y: grid.originY + (j + 0.5) * cell,
-				}, geometry);
-				if (inRegion && inObject) {
-					intersection++;
-				}
-				if (inRegion || inObject) {
-					union++;
-				}
-			}
-		}
-		return union > 0 && intersection / union >= 0.82;
-	}
-
-	/**
-	 * Painter click: flood-fill the enclosed region under the pointer, then
-	 * either restyle the shape whose interior it matches, or trace the region
-	 * into an explicit fill path inserted below the strokes that bound it.
-	 */
-	private paintAt(point: TikzCoordinate): void {
-		const cell = Math.max(0.015, Math.min(0.08, this.pxToCm(2)));
-		const outcome = floodFillRegion(this.geometries, point, { cellCm: cell });
-		if (outcome.kind === 'blocked') {
-			this.announce('Paint: click inside a region, not on a stroke.');
-			return;
-		}
-		if (outcome.kind === 'open') {
-			this.announce('Paint: this area is not enclosed — close the shape first.');
-			return;
-		}
-		const region = outcome.region;
-		const edit = this.paintStyleEdit();
-
-		const candidate = containmentHit(this.geometries, point);
-		if (candidate && candidate.object.type !== 'locked'
-			&& this.regionMatchesObject(region, candidate)) {
-			const patches = styleEditPatches(this.scene.source, candidate.object, edit);
-			if (this.commitPatches(patches)) {
-				this.setSelection([candidate.object.id]);
-				this.announce('Filled the shape.');
-			}
-			return;
-		}
-		this.commitPaintedRegion(region, edit);
-	}
-
-	/** Write the traced region as a `\fill`/`\path` statement. */
-	private commitPaintedRegion(region: FloodFillRegion, edit: StyleEdit): void {
-		// Insert before the earliest statement whose geometry touches the
-		// region, so the bounding strokes keep painting over the new fill.
-		let anchor: SceneObject | null = null;
-		const pad = region.grid.cellCm * 2;
-		for (const geometry of this.geometries) {
-			const bounds = geometry.bounds;
-			if (!bounds
-				|| bounds.maxX < region.bounds.minX - pad || bounds.minX > region.bounds.maxX + pad
-				|| bounds.maxY < region.bounds.minY - pad || bounds.minY > region.bounds.maxY + pad) {
-				continue;
-			}
-			if (!this.scene.pictures[geometry.object.pictureIndex]?.editable) {
-				continue;
-			}
-			if (!anchor || geometry.object.span.from < anchor.span.from) {
-				anchor = geometry.object;
-			}
-		}
-		const picture = anchor
-			? this.scene.pictures[anchor.pictureIndex]
-			: insertionPicture(this.scene);
-
-		const loopTexts = region.loops.map(loop => {
-			const parts = loop.map(vertex =>
-				formatPoint(this.toPictureSpace(picture.transform, vertex)));
-			const lines: string[] = [];
-			for (let index = 0; index < parts.length; index += 6) {
-				lines.push(parts.slice(index, index + 6).join(' -- '));
-			}
-			return `${lines.join('\n  -- ')} -- cycle`;
-		});
-		const body = loopTexts.join('\n  ');
-
-		const holeTokens = region.loops.length > 1 ? ['even odd rule'] : [];
-		const solidOnly = edit.shading === undefined && edit.pattern === undefined;
-		let statement: string;
-		if (solidOnly) {
-			const color = edit.fillColor ?? 'black';
-			const tokens = [...holeTokens, ...(color !== 'black' ? [color] : [])];
-			statement = `\\fill${tokens.length ? `[${tokens.join(', ')}]` : ''} ${body};`;
-		} else {
-			// Gradients and patterns are fill actions of their own; `\path`
-			// carries them without adding a stroke.
-			statement = `\\path[${applyStyleEdit(holeTokens.join(', '), edit)}] ${body};`;
-		}
-
-		const insertionOffset = anchor
-			? this.scene.source.lastIndexOf('\n', anchor.span.from - 1) + 1
-			: null;
-		const patches = anchor
-			? insertStatementBeforePatches(this.scene.source, anchor, statement)
-			: insertStatementPatches(this.scene, picture, statement);
-		if (this.commitPatches(patches)) {
-			const firstLine = statement.split('\n')[0];
-			const added = this.scene.objects.find(object =>
-				(insertionOffset === null || object.span.from >= insertionOffset)
-				&& this.scene.source.startsWith(firstLine, object.span.from));
-			if (added) {
-				this.setSelection([added.id]);
-			}
-			this.announce('Painted the enclosed region.');
-		}
+		}, retarget('shading'));
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -2523,7 +3366,10 @@ export class VisualTikzEditor {
 	 */
 	private patternLibraryPatches(patches: readonly SourcePatch[]): SourcePatch[] {
 		const replacements = patches.map(patch => patch.replacement).join('\n');
-		const lines: string[] = [];
+		// Palette and custom colors are written as names (`luatikzBlue`,
+		// `luatikzC1F77B4`) so the source stays readable and the color stays
+		// exact; each needs its \definecolor the first time it is used here.
+		const lines: string[] = missingColorDeclarations(replacements, this.scene.source);
 		if (/\bpattern(?: color)?=/.test(replacements)) {
 			if (!/\\usetikzlibrary\s*\{[^}]*\bpatterns\b/.test(this.scene.source)) {
 				lines.push('\\usetikzlibrary{patterns}');
@@ -2541,13 +3387,15 @@ export class VisualTikzEditor {
 			&& !this.scene.source.includes('sources/symbol/sign rotation')) {
 			lines.push('\\ctikzset{sources/symbol/sign rotation/.initial=auto}');
 		}
-		// circuitikz's stock zigzag is tall and wide enough to dominate a
-		// note-sized diagram, and it did not match the compact glyph the
-		// canvas previews while you place one. These are the proportions the
-		// preview draws, so what you place is what compiles.
-		if (/\bto\[R[,\]]/.test(replacements)
-			&& !this.scene.source.includes('bipoles/resistor')) {
-			lines.push('\\ctikzset{bipoles/resistor/height=.16, bipoles/resistor/width=.6}');
+		// circuitikz draws bipole bodies at `bipoles/thickness` times the
+		// path's line width — 2 by default — so a resistor's zigzag came out
+		// visibly heavier than the leads running into it. The per-class key
+		// thins the zigzag alone: the leads are part of the path and keep its
+		// own width. 1, not less: below the path's width the zigzag starts
+		// looking like a different pen from the wire it sits on.
+		if (RESISTOR_BIPOLE_RE.test(replacements)
+			&& !this.scene.source.includes('resistors/thickness')) {
+			lines.push(`\\ctikzset{resistors/thickness=${RESISTOR_THICKNESS}}`);
 		}
 		if (!lines.length) {
 			return [];
@@ -2625,6 +3473,60 @@ export class VisualTikzEditor {
 		this.announce('Duplicated selection.');
 	}
 
+	/**
+	 * Send the selection to the front or the back of its picture.
+	 *
+	 * In TikZ z-order *is* statement order, so this moves whole statements
+	 * rather than setting a property. Selections spanning several pictures
+	 * are reordered within each one; the patches stay disjoint, so it is a
+	 * single undo step.
+	 */
+	reorderSelection(to: 'front' | 'back'): void {
+		const selected = this.selectedGeometries()
+			.filter(geometry => geometry.object.type !== 'locked');
+		if (!selected.length) {
+			this.announce('Select something first.');
+			return;
+		}
+		const byPicture = new Map<number, SceneObject[]>();
+		for (const geometry of selected) {
+			const list = byPicture.get(geometry.object.pictureIndex) ?? [];
+			list.push(geometry.object);
+			byPicture.set(geometry.object.pictureIndex, list);
+		}
+		const patches: SourcePatch[] = [];
+		for (const [pictureIndex, objects] of byPicture) {
+			const siblings = this.scene.objects
+				.filter(object => object.pictureIndex === pictureIndex);
+			const order = new Map(siblings.map((object, index) => [object.id, index]));
+			objects.sort((one, other) =>
+				(order.get(one.id) ?? 0) - (order.get(other.id) ?? 0));
+			patches.push(...reorderObjectsPatches(
+				this.scene.source, objects, siblings, to,
+			));
+		}
+		if (!patches.length) {
+			this.announce(`Already at the ${to}.`);
+			return;
+		}
+		// Object ids are positional (`p0:s3`), so reordering renames them.
+		// The moved statements land as a run at one end of each picture, which
+		// is how the selection is found again after the re-parse.
+		const counts = [...byPicture].map(([pictureIndex, objects]) =>
+			[pictureIndex, objects.length] as const);
+		if (this.commitPatches(patches)) {
+			const kept: string[] = [];
+			for (const [pictureIndex, count] of counts) {
+				const siblings = this.scene.objects
+					.filter(object => object.pictureIndex === pictureIndex);
+				const run = to === 'front' ? siblings.slice(-count) : siblings.slice(0, count);
+				kept.push(...run.map(object => object.id));
+			}
+			this.setSelection(kept);
+			this.announce(`Moved to the ${to}.`);
+		}
+	}
+
 	copySelection(): void {
 		const selected = this.selectedGeometries()
 			.filter(geometry => geometry.object.type !== 'locked');
@@ -2654,16 +3556,36 @@ export class VisualTikzEditor {
 		this.commitNewStatement(texts.map(text => text.trim()).join('\n'));
 	}
 
-	private applyStyle(edit: StyleEdit): void {
+	/**
+	 * Apply a style edit to the selection, or to the defaults for new objects
+	 * when nothing is selected.
+	 *
+	 * `commandFor` is for the handful of commands that are an option in
+	 * disguise: it returns the command a statement should carry after the
+	 * edit, or null to leave it alone.
+	 */
+	private applyStyle(
+		edit: StyleEdit,
+		commandFor?: (object: SceneObject) => string | null,
+	): void {
 		const selected = this.selectedGeometries()
 			.filter(geometry => geometry.object.type !== 'locked');
+		// The panel always shows "the current style", so an edit sets the
+		// defaults for what comes next even when it also restyles a
+		// selection. Without this, picking a color with a shape selected left
+		// the painter and the next drawn object on the previous color — the
+		// panel said red and the bucket poured black.
+		this.mergeStyleDefaults(edit);
 		if (!selected.length) {
-			// With nothing selected the panel sets defaults for new objects.
-			this.mergeStyleDefaults(edit);
 			return;
 		}
-		const patches = selected.flatMap(geometry =>
-			styleEditPatches(this.scene.source, geometry.object, edit));
+		const patches = selected.flatMap(geometry => {
+			const command = commandFor?.(geometry.object) ?? null;
+			return [
+				...(command ? commandRewritePatches(geometry.object, command) : []),
+				...styleEditPatches(this.scene.source, geometry.object, edit),
+			];
+		});
 		this.commitPatches(patches);
 	}
 
@@ -2706,11 +3628,63 @@ export class VisualTikzEditor {
 				defaults.shading = undefined;
 			}
 		}
-		if (edit.opacity !== undefined) {
-			defaults.opacity = edit.opacity ?? undefined;
+		if (edit.strokeOpacity !== undefined) {
+			defaults.strokeOpacity = edit.strokeOpacity ?? undefined;
+		}
+		if (edit.fillOpacity !== undefined) {
+			defaults.fillOpacity = edit.fillOpacity ?? undefined;
 		}
 		if (edit.roundedCorners !== undefined) {
 			defaults.roundedCorners = edit.roundedCorners ?? undefined;
+		}
+	}
+
+	/**
+	 * The Style panel's defaults, cut down to what the thing being drawn can
+	 * actually use.
+	 *
+	 * The panel is one set of defaults for every tool, which is right for a
+	 * color and wrong for everything that only belongs to one kind of
+	 * object. Drawing an arrow and then dropping a resistor gave the
+	 * resistor an arrowhead on one lead; a fill picked for a circle rode
+	 * along into the next wire. What a new object carries is now decided by
+	 * what it is, not by what was drawn before it.
+	 *
+	 *  - `stroke`: color, width, dash and opacity. For wires and components,
+	 *    which have no interior and never carry a head of their own.
+	 *  - `shape`: everything except the arrow keys.
+	 */
+	private styleFor(kind: 'stroke' | 'shape'): ObjectStyle {
+		const {
+			arrows, arrowTip, fillColor, fillOpacity, shading, pattern, roundedCorners,
+			...rest
+		} = this.styleDefaults;
+		if (kind === 'stroke') {
+			return rest;
+		}
+		return {
+			...rest,
+			...(fillColor !== undefined ? { fillColor } : {}),
+			...(fillOpacity !== undefined ? { fillOpacity } : {}),
+			...(shading !== undefined ? { shading } : {}),
+			...(pattern !== undefined ? { pattern } : {}),
+			...(roundedCorners !== undefined ? { roundedCorners } : {}),
+		};
+	}
+
+	/**
+	 * Set the bend on every selected `to` path.
+	 *
+	 * Nothing is remembered between arcs: each is drawn through a point of
+	 * its own, so the previous one's angle is not a useful default.
+	 */
+	private applyBend(bendDeg: number): void {
+		const selected = this.selectedGeometries()
+			.filter(geometry => geometry.object.type === 'path');
+		const patches = selected.flatMap(geometry =>
+			setBendPatches(this.scene.source, geometry.object, bendDeg));
+		if (patches.length) {
+			this.commitPatches(patches);
 		}
 	}
 
@@ -2740,16 +3714,33 @@ export class VisualTikzEditor {
 			snapToGrid: this.snapOn,
 			snapToObjects: this.snapOn,
 			candidates: snapCandidates(this.geometries, excludeObjectId),
+			pins: pinCandidates(this.scene, excludeObjectId),
 			toleranceCm: this.pxToCm(8),
 		};
 	}
 
-	private snapDrawPoint(raw: TikzCoordinate, shift: boolean, anchor?: TikzCoordinate): TikzCoordinate {
+	/**
+	 * The point a draw gesture should use: axis-constrained if Shift is held,
+	 * then snapped.
+	 *
+	 * Returns the terminal's name alongside the position when the point landed
+	 * on a pin, so whatever commits the gesture can write `(Q1.gate)`. The
+	 * constraint runs first: a Shift-drag that ends up on a pin is still on
+	 * that pin, and one that does not is plain numbers.
+	 */
+	private snapDrawPoint(raw: TikzCoordinate, shift: boolean, anchor?: TikzCoordinate): AnchoredPoint {
 		let point = raw;
 		if (shift && anchor) {
 			point = axisConstrain(point, anchor);
 		}
-		return snapPoint(point, this.snapContext()).point;
+		const snapped = snapPoint(point, this.snapContext());
+		return snapped.pin ? { ...snapped.point, ref: snapped.pin.ref } : snapped.point;
+	}
+
+	/** Display point → picture coordinates, keeping any terminal anchor. */
+	private toSourceAnchored(transform: PictureTransform, point: AnchoredPoint): AnchoredPoint {
+		const source = this.toPictureSpace(transform, point);
+		return point.ref ? { ...source, ref: point.ref } : source;
 	}
 
 	/* ---------------------------------------------------------------------- */
@@ -2838,6 +3829,7 @@ export class VisualTikzEditor {
 	}
 
 	private toolStart(pointer: PointerLike): void {
+		this.pendingFreehandSnap = null;
 		this.root.focus({ preventScroll: true });
 		const point = this.clientToCm(pointer.clientX, pointer.clientY);
 		if (!point) {
@@ -2849,13 +3841,18 @@ export class VisualTikzEditor {
 			return;
 		}
 		if (this.tool === 'text' || this.tool === 'math' || this.tool === 'plot'
-			|| this.tool === 'paint' || this.tool === 'circuit') {
+			|| this.tool === 'circuit' || this.tool === 'dot') {
 			// Circuit components drop with a click at the previewed position;
-			// their endpoints are draggable afterwards.
+			// their endpoints are draggable afterwards. The dot is one of
+			// them, reached from the Line menu because that is where someone
+			// looks for the thing they put on a wire.
 			this.gesture = { kind: 'pen-click' };
 			return;
 		}
-		if (this.tool === 'path' || this.tool === 'bezier') {
+		if (this.tool === 'path' || this.tool === 'bezier'
+			|| this.tool === 'arc-line' || this.tool === 'arc-arrow') {
+			// Arcs are drawn with three clicks, not a drag: a drag can only
+			// say where the curve ends, never which way it bulges.
 			this.gesture = { kind: 'pen-click' };
 			return;
 		}
@@ -2905,6 +3902,7 @@ export class VisualTikzEditor {
 				handle,
 				current: handle.posCm,
 				shift: !!pointer.shiftKey,
+				moved: false,
 			};
 			return;
 		}
@@ -3029,6 +4027,9 @@ export class VisualTikzEditor {
 			case 'handle': {
 				const snapped = this.snapDrawPoint(point, !!pointer.shiftKey, gesture.handle.posCm);
 				gesture.current = snapped;
+				gesture.moved = gesture.moved
+					|| Math.hypot(point.x - gesture.handle.posCm.x, point.y - gesture.handle.posCm.y)
+						> CLICK_DRAG_THRESHOLD_CM;
 				this.applyHandlePreview(gesture);
 				return;
 			}
@@ -3077,15 +4078,150 @@ export class VisualTikzEditor {
 		return null;
 	}
 
+	/**
+	 * The names of the nodes moving in this gesture.
+	 *
+	 * A reference to one of them is carried along by that node's own move, so
+	 * the statement holding it moves whole, like any other. Only a reference
+	 * to something staying behind holds an endpoint back.
+	 */
+	private movingNodeNames(objectIds: readonly string[]): Set<string> {
+		const names = new Set<string>();
+		for (const id of objectIds) {
+			const object = this.geometries.find(entry => entry.object.id === id)?.object;
+			if (object?.type === 'node' && object.name) {
+				names.add(object.name);
+			}
+		}
+		return names;
+	}
+
+	/**
+	 * A copy of `object` moved by `delta` (picture space), with anchored
+	 * points left where they are — what {@link translateObjectPatches} will
+	 * actually write.
+	 *
+	 * `held` says whether anything stayed behind. When nothing did, the caller
+	 * keeps the one-attribute SVG translate, which is every move in a diagram
+	 * with no pinned wires.
+	 */
+	private previewObjectMoved(
+		object: SceneObject,
+		delta: TikzCoordinate,
+		staying: (ref: CoordinateRef) => boolean,
+	): { object: SceneObject; held: boolean } | null {
+		if (object.type === 'locked') {
+			return null;
+		}
+		let held = false;
+		// A resolved reference carries its absolute position in x/y, so a
+		// token that is not held moves exactly like a numeric one — and a
+		// relative token is never patched, because its base moves for it.
+		const move = (token: CoordinateToken): CoordinateToken => {
+			if (token.ref && staying(token.ref)) {
+				held = true;
+				return { ...token };
+			}
+			return token.prefix === ''
+				? { ...token, x: token.x + delta.x, y: token.y + delta.y }
+				: { ...token };
+		};
+
+		if (object.type === 'node') {
+			const at = move(object.at);
+			return { object: { ...object, at: { ...at, resolved: { x: at.x, y: at.y } } }, held };
+		}
+		if (object.type !== 'path') {
+			return null;
+		}
+		const elements = object.elements.map(element => {
+			if (element.kind === 'coord') {
+				return { ...element, coord: move(element.coord) };
+			}
+			if (element.kind === 'curveTo') {
+				return {
+					...element,
+					c1: move(element.c1),
+					c2: element.c2 ? move(element.c2) : element.c2,
+				};
+			}
+			return element;
+		});
+		// Re-walk the `+`/`++` chain: a held point is the base the rest of the
+		// path measures from, so holding one end bends the path rather than
+		// sliding it.
+		resolveCoordinateChain(elements);
+		return { object: { ...object, elements }, held };
+	}
+
+	/** A display-space delta in the frame one object's coordinates live in. */
+	private objectDelta(object: SceneObject, delta: { dx: number; dy: number }): TikzCoordinate {
+		const inverse = invertTransform(this.frameOf(object));
+		return inverse
+			? applyLinear(inverse, { x: delta.dx, y: delta.dy })
+			: { x: delta.dx, y: delta.dy };
+	}
+
 	private applyMovePreview(objectIds: string[], delta: { dx: number; dy: number }): void {
+		const staying = (() => {
+			const moving = this.movingNodeNames(objectIds);
+			return (ref: CoordinateRef) => !moving.has(ref.node);
+		})();
+		const previews = objectIds.map(id => {
+			const geometry = this.geometries.find(entry => entry.object.id === id);
+			if (!geometry) {
+				return null;
+			}
+			const picture = this.scene.pictures[geometry.object.pictureIndex];
+			const moved = this.previewObjectMoved(
+				geometry.object, this.objectDelta(geometry.object, delta), staying,
+			);
+			return moved ? { id, picture, ...moved } : null;
+		});
+
 		const dxPt = delta.dx * PT_PER_CM;
 		const dyPt = -delta.dy * PT_PER_CM;
-		for (const id of objectIds) {
-			const group = this.layerObjects.querySelector(`[data-luatikz-object-id="${id}"]`);
-			group?.setAttribute('transform', `translate(${dxPt} ${dyPt})`);
-			group?.classList.add('is-live');
+		if (!previews.some(preview => preview?.held)) {
+			// Nothing is pinned: slide the rendered groups, which costs one
+			// attribute per frame instead of a re-render.
+			for (const id of objectIds) {
+				const group = this.layerObjects.querySelector(`[data-luatikz-object-id="${id}"]`);
+				group?.setAttribute('transform', `translate(${dxPt} ${dyPt})`);
+				group?.classList.add('is-live');
+			}
+			this.layerOverlay.setAttribute('transform', `translate(${dxPt} ${dyPt})`);
+			return;
 		}
-		this.layerOverlay.setAttribute('transform', `translate(${dxPt} ${dyPt})`);
+
+		// Something is pinned, so the selection no longer moves as one piece
+		// and a translate would show a move that is not what gets written.
+		// Draw each object where it is really going.
+		const context = this.renderContext();
+		this.movePreviewRendered = true;
+		const geometries: ObjectGeometry[] = [];
+		for (const preview of previews) {
+			if (!preview) {
+				continue;
+			}
+			const geometry = resolveObjectGeometry(preview.object, preview.picture);
+			geometries.push(geometry);
+			const fresh = renderObjectGroup(context, geometry);
+			fresh.classList.add('is-live');
+			const old = this.layerObjects.querySelector(`[data-luatikz-object-id="${preview.id}"]`);
+			if (old) {
+				old.replaceWith(fresh);
+			} else {
+				this.layerObjects.appendChild(fresh);
+			}
+		}
+		this.layerOverlay.removeAttribute('transform');
+		renderSelectionOverlay(
+			context,
+			this.layerOverlay,
+			geometries,
+			this.tool === 'select' ? geometries.flatMap(geometry => geometry.handles) : [],
+			this.rotateHandleInfo(geometries)?.grip ?? null,
+		);
 	}
 
 	private clearMovePreview(): void {
@@ -3094,6 +4230,13 @@ export class VisualTikzEditor {
 			group.classList.remove('is-live');
 		}
 		this.layerOverlay.removeAttribute('transform');
+		if (this.movePreviewRendered) {
+			// Those groups are drawings of a preview object, not of the
+			// scene. Only a re-render puts the real ones back — a cancelled
+			// move would otherwise leave the preview on screen.
+			this.movePreviewRendered = false;
+			this.dirtyScene = true;
+		}
 	}
 
 	/** Live rotation preview: SVG rotate about the pivot (pt space, y down). */
@@ -3136,6 +4279,14 @@ export class VisualTikzEditor {
 		renderSelectionOverlay(context, this.layerOverlay, [previewGeometry], previewGeometry.handles);
 	}
 
+	/**
+	 * The frame an object's own coordinates are written in: the picture's,
+	 * composed with any `scope` it sits inside.
+	 */
+	private frameOf(object: SceneObject): PictureTransform {
+		return objectTransform(object, this.scene.pictures[object.pictureIndex]);
+	}
+
 	/** Display point → the picture's source coordinates (inverse transform). */
 	private toPictureSpace(transform: PictureTransform, point: TikzCoordinate): TikzCoordinate {
 		const inverse = invertTransform(transform);
@@ -3148,8 +4299,7 @@ export class VisualTikzEditor {
 		handle: ObjectHandle,
 		target: TikzCoordinate,
 	): SceneObject | null {
-		const picture = this.scene.pictures[object.pictureIndex];
-		let source = this.toPictureSpace(picture.transform, target);
+		let source = this.toPictureSpace(this.frameOf(object), target);
 		if (object.type === 'path' && object.optionShift) {
 			source = { x: source.x - object.optionShift.x, y: source.y - object.optionShift.y };
 		}
@@ -3183,7 +4333,7 @@ export class VisualTikzEditor {
 				if (!center) {
 					return element;
 				}
-				const scaleAvg = uniformScale(picture.transform) || 1;
+				const scaleAvg = uniformScale(this.frameOf(object)) || 1;
 				const displayRadius = Math.hypot(target.x - center.posCm.x, target.y - center.posCm.y);
 				const cm = Math.max(displayRadius / scaleAvg, 0.02);
 				return {
@@ -3217,10 +4367,6 @@ export class VisualTikzEditor {
 			}
 			case 'freehand': {
 				this.clearFreehandHold();
-				if (gesture.recognized) {
-					this.commitRecognizedShape(gesture.recognized);
-					break;
-				}
 				const transform = insertionPicture(this.scene).transform;
 				const draft = {
 					...gesture.draft,
@@ -3229,12 +4375,38 @@ export class VisualTikzEditor {
 						...this.toPictureSpace(transform, sample),
 					})),
 				};
+				// Built whether or not the stroke snaps: it is either what we
+				// commit, or what Escape puts back.
 				const statement = generateFreehandStatement(
 					draft,
 					this.freehandSmoothingPx,
 					this.pxToCm(1) / (uniformScale(transform) || 1),
 					this.styleDefaults,
 				);
+
+				// Recognition used to run from the hold timer alone, so a
+				// stroke that was simply drawn and released was never offered
+				// a shape — you had to keep the pointer down and hold still
+				// for FREEHAND_HOLD_MS to see any of it. Releasing is how a
+				// stroke normally ends, so it has to try too.
+				const held = gesture.recognized;
+				const shape = held
+					?? (this.snapFreehandShapes
+						? recognizeStroke(gesture.draft.points, this.pxToCm(8))
+						: null);
+				if (shape) {
+					this.commitRecognizedShape(shape, { offerRevert: !held });
+					// A held snap was previewed and accepted on release, so it
+					// needs no way back. One found on release did not ask, and
+					// plain undo would drop the stroke rather than restore it.
+					if (!held && statement) {
+						const objectId = [...this.selection][0];
+						this.pendingFreehandSnap = objectId
+							? { objectId, freehandStatement: statement }
+							: null;
+					}
+					break;
+				}
 				if (statement) {
 					this.commitNewStatement(statement);
 					this.announce('Freehand stroke added.');
@@ -3264,11 +4436,7 @@ export class VisualTikzEditor {
 						if (!geometry) {
 							continue;
 						}
-						const picture = this.scene.pictures[geometry.object.pictureIndex];
-						const inverse = invertTransform(picture.transform);
-						const delta = inverse
-							? applyLinear(inverse, { x: gesture.delta.dx, y: gesture.delta.dy })
-							: { x: gesture.delta.dx, y: gesture.delta.dy };
+						const delta = this.objectDelta(geometry.object, gesture.delta);
 						patches.push(...translateObjectPatches(geometry.object, delta.x, delta.y));
 					}
 					this.commitPatches(patches);
@@ -3337,11 +4505,12 @@ export class VisualTikzEditor {
 					this.openTextInput(this.snapDrawPoint(point, false), this.tool === 'math');
 				} else if (this.tool === 'plot') {
 					this.openPlotInput(point);
-				} else if (this.tool === 'paint') {
-					this.paintAt(point);
 				} else if (this.tool === 'circuit') {
 					this.placeCircuitComponent(this.snapDrawPoint(point, false));
-				} else if (this.tool === 'path' || this.tool === 'bezier') {
+				} else if (this.tool === 'dot') {
+					this.placeJunctionDot(this.snapDrawPoint(point, false));
+				} else if (this.tool === 'path' || this.tool === 'bezier'
+					|| this.tool === 'arc-line' || this.tool === 'arc-arrow') {
 					this.clickDraftAddPoint(this.snapDrawPoint(point, !!pointer.shiftKey, this.clickDraft?.points.at(-1)));
 				}
 				break;
@@ -3368,7 +4537,7 @@ export class VisualTikzEditor {
 		this.flushPendingSync();
 	}
 
-	private commitShape(tool: DragShapeTool, start: TikzCoordinate, end: TikzCoordinate): void {
+	private commitShape(tool: DragShapeTool, start: AnchoredPoint, end: AnchoredPoint): void {
 		const size = Math.hypot(end.x - start.x, end.y - start.y);
 		if (size < CLICK_DRAG_THRESHOLD_CM) {
 			return;
@@ -3378,15 +4547,34 @@ export class VisualTikzEditor {
 		// re-place it exactly where it was drawn.
 		const transform = insertionPicture(this.scene).transform;
 		const toSource = (point: TikzCoordinate) => this.toPictureSpace(transform, point);
+		// Only the two-point wire tools carry anchors through: a rectangle or
+		// a star corner that happened to land on a gate is a coincidence, and
+		// writing `(Q1.gate)` there would move the whole shape with the
+		// transistor.
+		const toWireSource = (point: AnchoredPoint) => this.toSourceAnchored(transform, point);
 		const lengthScale = uniformScale(transform) || 1;
-		const style = this.styleDefaults;
+		const style = this.styleFor('shape');
+		// Heads come from the tool, never from the panel's defaults: a
+		// sticky `arrows` value is how a resistor ended up with an
+		// arrowhead on one of its leads. The tip *shape* still comes from
+		// the panel, since that is the only place it is set.
+		const wireStyle = (arrows: NonNullable<ObjectStyle['arrows']>): ObjectStyle => ({
+			...this.styleFor('stroke'),
+			arrows,
+			...(this.styleDefaults.arrowTip && arrows
+				? { arrowTip: this.styleDefaults.arrowTip }
+				: {}),
+		});
 		let statement: string | null = null;
 		switch (tool) {
 			case 'line':
-				statement = generateLine(toSource(start), toSource(end), { ...style, arrows: style.arrows ?? '' });
+				statement = generateLine(toWireSource(start), toWireSource(end), wireStyle(''));
 				break;
 			case 'arrow':
-				statement = generateLine(toSource(start), toSource(end), { ...style, arrows: style.arrows || '->' });
+				statement = generateLine(toWireSource(start), toWireSource(end), wireStyle('->'));
+				break;
+			case 'double-arrow':
+				statement = generateLine(toWireSource(start), toWireSource(end), wireStyle('<->'));
 				break;
 			case 'rect':
 				statement = generateRectangle(toSource(start), toSource(end), style);
@@ -3422,6 +4610,22 @@ export class VisualTikzEditor {
 			case 'grid-path':
 				statement = generateGridPath(toSource(start), toSource(end), Math.max(this.gridStepCm, 0.25), style);
 				break;
+			case 'axes': {
+				// Drag from the origin to the far corner: the axes run that
+				// way, each with a short stub behind the origin so the two
+				// arrows cross rather than meet in a corner.
+				const axes = axesEndpoints(start, end);
+				if (axes) {
+					const axisStyle = this.styleFor('stroke');
+					statement = [
+						generateAxis(toWireSource(axes.x.from), toWireSource(axes.x.to),
+							'x', axes.x.anchor, axisStyle),
+						generateAxis(toWireSource(axes.y.from), toWireSource(axes.y.to),
+							'y', axes.y.anchor, axisStyle),
+					].join('\n');
+				}
+				break;
+			}
 			case 'diamond': {
 				const rx = Math.abs(end.x - start.x);
 				const ry = Math.abs(end.y - start.y);
@@ -3451,6 +4655,25 @@ export class VisualTikzEditor {
 	 * {@link CIRCUIT_SPAN_CM} span centered on the click; endpoints stay
 	 * draggable afterwards. Ground hangs its symbol from the point itself.
 	 */
+	/**
+	 * Drop a circuitikz junction dot (`circ`) at the click.
+	 *
+	 * The same node the Circuit menu's Dot places, and deliberately so: it
+	 * has to match the dots in a circuit drawn beside it, down to the radius
+	 * circuitikz picks from the current line width.
+	 */
+	private placeJunctionDot(point: AnchoredPoint): void {
+		const transform = insertionPicture(this.scene).transform;
+		const name = nextNodeName(this.scene.source, CATEGORY_NODE_PREFIX.terminal);
+		this.commitNewStatement(generateCircuitNode(
+			this.toSourceAnchored(transform, point),
+			'circ',
+			this.styleFor('stroke'),
+			name,
+		));
+		this.announce(`Junction dot placed as ${name}.`);
+	}
+
 	private placeCircuitComponent(point: TikzCoordinate): void {
 		const spec = this.circuitComponent;
 		// The drop replaces the preview: only the placed component remains
@@ -3459,12 +4682,17 @@ export class VisualTikzEditor {
 		const transform = insertionPicture(this.scene).transform;
 		const toSource = (p: TikzCoordinate) => this.toPictureSpace(transform, p);
 		if (!spec.bipole) {
+			// Named on the way in. Wiring to a terminal needs a name to refer
+			// to, and allocating it later would mean rewriting the statement
+			// the first time a wire wanted it.
+			const name = nextNodeName(this.scene.source, CATEGORY_NODE_PREFIX[spec.category]);
 			this.commitNewStatement(generateCircuitNode(
-				toSource(point),
+				this.toSourceAnchored(transform, point),
 				spec.nodeShape ?? 'ground',
-				this.styleDefaults,
+				this.styleFor('stroke'),
+				name,
 			));
-			this.announce(`${spec.label} placed.`);
+			this.announce(`${spec.label} placed as ${name}.`);
 			return;
 		}
 		const half = CIRCUIT_SPAN_CM / 2;
@@ -3472,7 +4700,7 @@ export class VisualTikzEditor {
 			toSource({ x: point.x - half, y: point.y }),
 			toSource({ x: point.x + half, y: point.y }),
 			spec.bipole,
-			this.styleDefaults,
+			this.styleFor('stroke'),
 		));
 		this.announce(`${spec.label} placed — drag its endpoints to reroute.`);
 	}
@@ -3624,7 +4852,7 @@ export class VisualTikzEditor {
 			return false;
 		}
 		gesture.recognized = shape;
-		this.announce(`${shape.kind === 'polygon' && shape.points.length === 3 ? 'triangle' : shape.kind} detected — release to keep it, move to keep drawing.`);
+		this.announce(`${this.shapeLabel(shape)} detected — release to keep it, move to keep drawing.`);
 		this.dirtyOverlay = true;
 		this.requestRender();
 		return true;
@@ -3649,7 +4877,15 @@ export class VisualTikzEditor {
 		}
 	}
 
-	private commitRecognizedShape(shape: RecognizedShape): void {
+	/** "triangle" reads better than "polygon" for the three-corner case. */
+	private shapeLabel(shape: RecognizedShape): string {
+		return shape.kind === 'polygon' && shape.points.length === 3 ? 'triangle' : shape.kind;
+	}
+
+	private commitRecognizedShape(
+		shape: RecognizedShape,
+		options: { offerRevert?: boolean } = {},
+	): void {
 		const transform = insertionPicture(this.scene).transform;
 		const toSource = (point: TikzCoordinate) => this.toPictureSpace(transform, point);
 		const lengthScale = uniformScale(transform) || 1;
@@ -3679,8 +4915,32 @@ export class VisualTikzEditor {
 		}
 		if (statement) {
 			this.commitNewStatement(statement);
-			this.announce(`Freehand stroke snapped to ${shape.kind}.`);
+			this.announce(options.offerRevert
+				? `Snapped to ${this.shapeLabel(shape)} — press Escape to keep the freehand stroke.`
+				: `Freehand stroke snapped to ${this.shapeLabel(shape)}.`);
 		}
+	}
+
+	/**
+	 * Put back the stroke a release-snap replaced, in place, as its own edit.
+	 * Not an undo: undo would remove the shape and leave nothing, which is the
+	 * opposite of what someone pressing Escape here wants.
+	 */
+	private revertFreehandSnap(): boolean {
+		const pending = this.pendingFreehandSnap;
+		this.pendingFreehandSnap = null;
+		if (!pending) {
+			return false;
+		}
+		const object = this.scene.objects.find(candidate => candidate.id === pending.objectId);
+		if (!object) {
+			return false;
+		}
+		if (this.commitPatches([{ oldSpan: object.span, replacement: pending.freehandStatement }])) {
+			this.announce('Kept the freehand stroke.');
+			return true;
+		}
+		return false;
 	}
 
 	/** Arc through a dragged chord with a fixed 90° counter-clockwise sweep. */
@@ -3704,15 +4964,33 @@ export class VisualTikzEditor {
 	private commitHandleDrag(
 		gesture: Extract<NonNullable<ActiveGesture>, { kind: 'handle' }>,
 	): void {
+		// A tap that never left the handle is not a drag. Committing it
+		// anyway rewrote the coordinate in the editor's own format — the
+		// same point, spelled differently — which dirtied the fence and
+		// spent an undo step on nothing.
+		if (!gesture.moved) {
+			this.clearMovePreview();
+			this.dirtyScene = true;
+			this.requestRender();
+			return;
+		}
 		const geometry = this.geometries.find(entry => entry.object.id === gesture.objectId);
 		if (!geometry || geometry.object.type === 'locked') {
 			return;
 		}
 		const object = geometry.object;
-		const picture = this.scene.pictures[object.pictureIndex];
-		let source = this.toPictureSpace(picture.transform, gesture.current);
+		let source: AnchoredPoint = this.toPictureSpace(this.frameOf(object), gesture.current);
 		if (object.type === 'path' && object.optionShift) {
+			// A shifted statement's coordinates are measured from the shift,
+			// so a reference would land the endpoint somewhere else entirely.
 			source = { x: source.x - object.optionShift.x, y: source.y - object.optionShift.y };
+		} else if (
+			gesture.current.ref
+			// Never anchor a node to itself: `\node (G1) at (G1)` has no
+			// position to resolve, and the parser would only lock it.
+			&& !(object.type === 'node' && object.name === gesture.current.ref.node)
+		) {
+			source = { ...source, ref: gesture.current.ref };
 		}
 
 		if (object.type === 'node') {
@@ -3750,7 +5028,7 @@ export class VisualTikzEditor {
 				.pop();
 			const center = centerHandle?.posCm ?? { x: 0, y: 0 };
 			const displayRadius = Math.hypot(gesture.current.x - center.x, gesture.current.y - center.y);
-			const radius = displayRadius / (uniformScale(picture.transform) || 1);
+			const radius = displayRadius / (uniformScale(this.frameOf(object)) || 1);
 			if (radius > 0.02) {
 				this.commitPatches([lengthTokenPatch(element.radius, radius)]);
 			}
@@ -3764,15 +5042,28 @@ export class VisualTikzEditor {
 	/* click-draft (path / bézier)                                             */
 	/* ---------------------------------------------------------------------- */
 
-	private clickDraftAddPoint(point: TikzCoordinate): void {
+	private clickDraftAddPoint(point: AnchoredPoint): void {
+		const tool = this.tool;
+		const arcTool = tool === 'arc-line' || tool === 'arc-arrow';
 		if (!this.clickDraft) {
 			this.clickDraft = {
-				tool: this.tool === 'bezier' ? 'bezier' : 'path',
+				tool: arcTool ? tool : tool === 'bezier' ? 'bezier' : 'path',
 				points: [point],
 				hover: null,
 			};
 			this.finishButton.classList.remove('luatikz-ve-hidden');
-			this.announce('Path started. Click to add points; Finish or double-click to commit; near the first point closes it.');
+			this.announce(arcTool
+				? 'Arc started. Click where it ends, then click a point the curve passes through.'
+				: 'Path started. Click to add points; Finish or double-click to commit; near the first point closes it.');
+		} else if (arcTool) {
+			this.clickDraft.points.push(point);
+			if (this.clickDraft.points.length === 2) {
+				this.announce('Now click a point the curve should pass through.');
+			}
+			if (this.clickDraft.points.length >= 3) {
+				this.commitClickDraft(false);
+				return;
+			}
 		} else {
 			const first = this.clickDraft.points[0];
 			if (
@@ -3799,8 +5090,49 @@ export class VisualTikzEditor {
 		}
 		const transform = insertionPicture(this.scene).transform;
 		const toSource = (point: TikzCoordinate) => this.toPictureSpace(transform, point);
+		if (draft.tool === 'arc-line' || draft.tool === 'arc-arrow') {
+			const [start, end, through] = draft.points;
+			const bendDeg = clampBend(through ? bendThroughPoint(start, end, through) : 0);
+			const arrows = draft.tool === 'arc-arrow' ? '->' : '';
+			this.commitNewStatement(generateBend(
+				this.toSourceAnchored(transform, start),
+				this.toSourceAnchored(transform, end),
+				bendDeg,
+				{
+					...this.styleFor('stroke'),
+					arrows,
+					...(this.styleDefaults.arrowTip && arrows
+						? { arrowTip: this.styleDefaults.arrowTip }
+						: {}),
+				},
+			));
+			// The three clicks place the curve; the popup is for the times
+			// you know the number — a 30° elbow to match the one above it.
+			// It reads the bend back off the committed statement rather than
+			// reusing the computed one, so the field shows what is actually
+			// in the source, rounding included.
+			const written = this.currentScene.objects
+				.find(object => object.id === this.selectionIds[0]);
+			if (written) {
+				this.openBendInput(
+					through ?? end,
+					written.type === 'path' ? pathBendDeg(written) : bendDeg,
+				);
+			}
+			this.dirtyOverlay = true;
+			this.requestRender();
+			return;
+		}
 		if (draft.tool === 'path') {
-			this.commitNewStatement(generatePolyline(draft.points.map(toSource), closed, this.styleDefaults));
+			// The path tool is the wire tool, so its vertices keep their
+			// anchors. A bezier's on-curve points do not: its control points
+			// are numeric, so an anchored end would slide away from its own
+			// handles when the component moved.
+			this.commitNewStatement(generatePolyline(
+				draft.points.map(point => this.toSourceAnchored(transform, point)),
+				closed,
+				this.styleDefaults,
+			));
 		} else {
 			const segments = catmullRomToBezier(draft.points);
 			this.commitNewStatement(generateCurvePath(
@@ -3887,6 +5219,65 @@ export class VisualTikzEditor {
 
 		this.textInputOverlay = overlay;
 		input.focus();
+	}
+
+	/**
+	 * The arc's bend, as a number, right after it is drawn.
+	 *
+	 * Three clicks put the curve where it looks right; this is for when it
+	 * has to *be* a number — 30° to match the elbow above it, 90° for a
+	 * semicircle. It opens pre-filled with what was drawn, so dismissing it
+	 * changes nothing, and it edits the arc that is still selected, so it is
+	 * the same edit as reshaping one later.
+	 */
+	private openBendInput(at: TikzCoordinate, bendDeg: number): void {
+		this.closeTextInput(false);
+		const overlay = this.el('div', 'luatikz-ve-text-input luatikz-ve-bend-input', this.canvasWrap);
+		this.el('span', 'luatikz-ve-bend-label', overlay).textContent = 'Arc bend';
+		const input = this.el('input', 'luatikz-ve-plot-range', overlay);
+		input.type = 'number';
+		input.min = String(-BEND_LIMIT_DEG);
+		input.max = String(BEND_LIMIT_DEG);
+		input.step = '5';
+		input.value = String(bendDeg);
+		input.title = 'Degrees: positive bends left of the direction of travel, negative right, 0 is straight';
+		input.setAttribute('aria-label', 'Arc bend in degrees');
+		const confirm = this.el('button', 'luatikz-ve-btn luatikz-ve-text-confirm', overlay);
+		confirm.type = 'button';
+		confirm.textContent = 'OK';
+		confirm.setAttribute('aria-label', 'Apply the bend');
+
+		const pt = cmToPt(at);
+		const rect = this.svg.getBoundingClientRect();
+		const wrapRect = this.canvasWrap.getBoundingClientRect();
+		const scale = this.pxPerPt();
+		const left = rect.left - wrapRect.left + (pt.x - this.viewBox.x) * scale;
+		const top = rect.top - wrapRect.top + (pt.y - this.viewBox.y) * scale;
+		overlay.style.left = `${Math.max(4, Math.min(left, wrapRect.width - 190))}px`;
+		overlay.style.top = `${Math.max(4, Math.min(top, wrapRect.height - 44))}px`;
+
+		const commit = () => {
+			const value = Number.parseFloat(input.value);
+			this.closeTextInput(false);
+			if (Number.isFinite(value)) {
+				this.applyBend(clampBend(value));
+			}
+		};
+		input.addEventListener('keydown', event => {
+			if (event.key === 'Enter') {
+				event.preventDefault();
+				commit();
+			} else if (event.key === 'Escape') {
+				event.preventDefault();
+				this.closeTextInput(false);
+			}
+			event.stopPropagation();
+		}, { signal: this.ac.signal });
+		confirm.addEventListener('click', commit, { signal: this.ac.signal });
+
+		this.textInputOverlay = overlay;
+		input.focus();
+		input.select();
 	}
 
 	private closeTextInput(commit: boolean): void {
@@ -4073,10 +5464,7 @@ export class VisualTikzEditor {
 				const isMath = /^\s*\$.*\$\s*$/.test(object.text);
 				this.setSelection([object.id]);
 				this.openTextInput(
-					applyToPoint(
-						this.scene.pictures[object.pictureIndex].transform,
-						object.at.resolved,
-					),
+					applyToPoint(this.frameOf(object), object.at.resolved),
 					isMath,
 					object,
 				);
@@ -4099,7 +5487,22 @@ export class VisualTikzEditor {
 			}
 			const meta = event.metaKey || event.ctrlKey;
 			const key = event.key;
+			if (key !== 'Escape') {
+				// The offer to put the stroke back lasts only until the user
+				// does something else; a stale Escape must not rewrite a shape
+				// drawn minutes ago.
+				this.pendingFreehandSnap = null;
+			}
 
+			// Tab walks the objects in source order, so the canvas is usable
+			// without a pointer. It falls through at the ends of the list
+			// rather than trapping focus on the canvas.
+			if (key === 'Tab' && !meta && !event.altKey) {
+				if (this.cycleSelection(event.shiftKey ? -1 : 1)) {
+					event.preventDefault();
+				}
+				return;
+			}
 			if (meta && (key === 'z' || key === 'Z')) {
 				event.preventDefault();
 				if (event.shiftKey) {
@@ -4124,6 +5527,18 @@ export class VisualTikzEditor {
 				this.pasteClipboard();
 				return;
 			}
+			// Z-order on the usual bracket shortcuts: in TikZ this reorders
+			// statements, so it is as undoable as any other edit.
+			if (meta && (key === ']' || key === '}')) {
+				event.preventDefault();
+				this.reorderSelection('front');
+				return;
+			}
+			if (meta && (key === '[' || key === '{')) {
+				event.preventDefault();
+				this.reorderSelection('back');
+				return;
+			}
 			// Before the meta bail-out: on macOS "delete" is Cmd+Backspace for
 			// many users, and plain Backspace/Delete must keep working too.
 			if (key === 'Delete' || key === 'Backspace') {
@@ -4137,6 +5552,12 @@ export class VisualTikzEditor {
 
 			if (key === 'Escape') {
 				event.preventDefault();
+				// Before every other meaning of Escape: this one is only live
+				// for the moment right after a snap nobody asked for, and the
+				// canvas is idle then anyway.
+				if (this.revertFreehandSnap()) {
+					return;
+				}
 				if (this.shapeMenuOpen) {
 					this.toggleShapeMenu(false);
 				} else if (this.textInputOverlay) {
@@ -4167,9 +5588,7 @@ export class VisualTikzEditor {
 					if (geometry.object.type === 'locked') {
 						continue;
 					}
-					const picture = this.scene.pictures[geometry.object.pictureIndex];
-					const inverse = invertTransform(picture.transform);
-					const delta = inverse ? applyLinear(inverse, { x: dx, y: dy }) : { x: dx, y: dy };
+					const delta = this.objectDelta(geometry.object, { dx, dy });
 					patches.push(...translateObjectPatches(geometry.object, delta.x, delta.y));
 				}
 				this.commitPatches(patches);

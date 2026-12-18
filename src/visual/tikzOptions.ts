@@ -1,4 +1,4 @@
-import { TIKZ_COLOR_NAMES } from './tikzColors';
+import { isKnownColorName } from './tikzColors';
 import type {
 	ArrowTipKind,
 	DashStyle,
@@ -111,11 +111,44 @@ export const PATTERN_NAMES = [
 	'sixpointed stars', 'bricks', 'checkerboard',
 ] as const;
 
-const COLOR_NAME_SET = new Set<string>(TIKZ_COLOR_NAMES);
+/**
+ * The fill action a path command implies before any of its options.
+ *
+ * `\shade` is `\path[shade]`, `\shadedraw` adds `draw`, and `\pattern` is
+ * `\path[pattern]`. The statements carry no option saying so, so the canvas
+ * and the Style panel would read them as unfilled paths without this. The
+ * values approximate pgf's own defaults (its `axis` shading runs gray to
+ * white up the shape); the compiled underlay stays the authority.
+ */
+export function commandImpliedStyle(command: string | null | undefined): ObjectStyle {
+	switch (command) {
+		case 'shade':
+		case 'shadedraw':
+			return { shading: { kind: 'vertical', from: 'gray', to: 'white' } };
+		case 'pattern':
+			// pgf needs a `pattern=` to draw anything; one written in the
+			// options is what shows. Absent, the statement would not compile,
+			// so the canvas shows a plain fill rather than inventing a tile.
+			return { fillColor: 'black!15' };
+		default:
+			return {};
+	}
+}
+
+/** Does the command stroke the path as well as fill it? */
+export function commandStrokes(command: string | null | undefined): boolean {
+	return command === 'draw' || command === 'filldraw' || command === 'shadedraw';
+}
+
+/** Does the command fill the path (with paint, a gradient or a tile)? */
+export function commandFills(command: string | null | undefined): boolean {
+	return command === 'fill' || command === 'filldraw'
+		|| command === 'shade' || command === 'shadedraw' || command === 'pattern';
+}
 
 function isColorExpression(token: string): boolean {
 	const [base] = token.split('!');
-	return COLOR_NAME_SET.has(base.trim());
+	return isKnownColorName(base);
 }
 
 function isArrowToken(token: string): boolean {
@@ -233,6 +266,12 @@ export function parseOptionStyle(options: string): ParsedOptionStyle {
 					break;
 				case 'opacity':
 					style.opacity = Number.parseFloat(kv.value);
+					break;
+				case 'draw opacity':
+					style.strokeOpacity = Number.parseFloat(kv.value);
+					break;
+				case 'fill opacity':
+					style.fillOpacity = Number.parseFloat(kv.value);
 					break;
 				case 'anchor':
 					style.anchor = kv.value;
@@ -352,7 +391,14 @@ export interface StyleEdit {
 	/** Setting a shading clears solid fill and pattern tokens (and back). */
 	shading?: ShadingStyle | null;
 	pattern?: PatternStyle | null;
-	opacity?: number | null;
+	/**
+	 * Opacity is written as the two halves rather than TikZ's combined
+	 * `opacity=`: setting one of them while a combined value is also present
+	 * would leave pgf multiplying the two, so an edit to either replaces the
+	 * shorthand with both explicit keys.
+	 */
+	strokeOpacity?: number | null;
+	fillOpacity?: number | null;
 	roundedCorners?: boolean | null;
 	anchor?: string | null;
 	fontSize?: ObjectStyle['fontSize'] | null;
@@ -360,6 +406,7 @@ export interface StyleEdit {
 
 type TokenClass =
 	| 'arrow' | 'lineWidth' | 'dash' | 'stroke' | 'fill' | 'opacity'
+	| 'strokeOpacity' | 'fillOpacity'
 	| 'rounded' | 'anchor' | 'fontSize'
 	| 'shadingTop' | 'shadingBottom' | 'shadingLeft' | 'shadingRight'
 	| 'shadingInner' | 'shadingOuter' | 'shadingBall' | 'shadingMiddle'
@@ -396,6 +443,12 @@ function classifyToken(text: string): TokenClass {
 		}
 		if (kv.key === 'opacity') {
 			return 'opacity';
+		}
+		if (kv.key === 'draw opacity') {
+			return 'strokeOpacity';
+		}
+		if (kv.key === 'fill opacity') {
+			return 'fillOpacity';
 		}
 		if (kv.key === 'anchor') {
 			return 'anchor';
@@ -575,11 +628,31 @@ function editTokens(
 			}
 		}
 	}
-	if (edit.opacity !== undefined) {
+	if (edit.strokeOpacity !== undefined || edit.fillOpacity !== undefined) {
+		// Whichever half was edited, both are written out and the combined
+		// `opacity=` shorthand is dropped: pgf multiplies the shorthand with
+		// the specific key, so leaving it would silently halve the other half.
+		const combined = current.opacity;
+		const resolve = (
+			edited: number | null | undefined,
+			written: number | undefined,
+		): number => {
+			if (edited !== undefined) {
+				return edited ?? 1;
+			}
+			return written ?? combined ?? 1;
+		};
+		const stroke = resolve(edit.strokeOpacity, current.strokeOpacity);
+		const fill = resolve(edit.fillOpacity, current.fillOpacity);
 		out.push({
-			cls: 'opacity',
-			token: edit.opacity !== null && edit.opacity < 1 ? `opacity=${edit.opacity}` : null,
+			cls: 'strokeOpacity',
+			token: stroke < 1 ? `draw opacity=${stroke}` : null,
 		});
+		out.push({
+			cls: 'fillOpacity',
+			token: fill < 1 ? `fill opacity=${fill}` : null,
+		});
+		clearToken('opacity');
 	}
 	if (edit.roundedCorners !== undefined) {
 		out.push({ cls: 'rounded', token: edit.roundedCorners ? 'rounded corners' : null });

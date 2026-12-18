@@ -10,7 +10,6 @@ import {
 	allSnippetCompletions,
 	NODE_ANCHOR_SUFFIXES,
 	snippetCompletionsForCategory,
-	type TikzSnippetCategory,
 } from '../latex/tikzSnippets';
 import { parseTikzBlockContext } from '../latex/tikzBlockContext';
 import { latexFenceLanguages, tikzFenceLanguages, enclosingFenceLine } from './tikzFences';
@@ -267,6 +266,4 @@ export function latexAutocompleteExtension(): Extension {
 	];
 }
 
-export function getCategoryCompletions(category: TikzSnippetCategory): Completion[] {
-	return snippetCompletionsForCategory(category);
-}
+

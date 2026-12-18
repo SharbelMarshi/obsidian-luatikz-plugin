@@ -120,4 +120,41 @@ const delta = snapping.snapTranslation({ x: 1, y: 1 }, 0.46, 0.04, context);
 close(delta.dx, 0.5);
 close(delta.dy, 0);
 
+// --- reveal: pan the minimum amount, never zoom ------------------------------
+{
+	// A 12x8 cm view centered on the origin.
+	const box = viewport.viewBoxFromCmBounds({ minX: -6, minY: -4, maxX: 6, maxY: 4 });
+	const reveal = (bounds, margin) => viewport.revealViewBox(box, bounds, margin);
+
+	// Already inside: nothing moves.
+	assert.deepEqual(reveal({ minX: -1, minY: -1, maxX: 1, maxY: 1 }), box);
+
+	// Off to the right: pan just far enough that the right edge plus the
+	// margin is visible, and never zoom.
+	const right = reveal({ minX: 8, minY: -1, maxX: 9, maxY: 1 }, 0.5);
+	close(right.w, box.w);
+	close(right.h, box.h);
+	close(right.x, (9 + 0.5 - 12) * PT_PER_CM);
+
+	// Off to the left.
+	const left = reveal({ minX: -9, minY: -1, maxX: -8, maxY: 1 }, 0.5);
+	close(left.x, (-9 - 0.5) * PT_PER_CM);
+	close(left.y, box.y);
+
+	// Above: Y is up in cm and down in the viewBox, so revealing something
+	// above the view decreases viewBox y.
+	const above = reveal({ minX: -1, minY: 6, maxX: 1, maxY: 7 }, 0.5);
+	close(above.y, -(7 + 0.5) * PT_PER_CM);
+	close(above.x, box.x);
+	const below = reveal({ minX: -1, minY: -7, maxX: 1, maxY: -6 }, 0.5);
+	close(below.y, (7 + 0.5) * PT_PER_CM - box.h);
+
+	// Bigger than the view on an axis: centered on that axis rather than
+	// jammed against an edge, and still no zoom.
+	const huge = reveal({ minX: 10, minY: -40, maxX: 30, maxY: 40 }, 0.5);
+	close(huge.w, box.w);
+	close(huge.x + huge.w / 2, 20 * PT_PER_CM);
+	close(huge.y + huge.h / 2, 0);
+}
+
 console.log('visual-viewport-snapping: ok');

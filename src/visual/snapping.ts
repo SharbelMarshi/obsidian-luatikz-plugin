@@ -1,4 +1,5 @@
 import type { TikzCoordinate } from '../utils/coordinatePick';
+import type { CoordinateRef } from './sceneTypes';
 
 /**
  * Snapping for the visual editor. All math is in TikZ cm — never raw pixels —
@@ -7,29 +8,67 @@ import type { TikzCoordinate } from '../utils/coordinatePick';
  * cm with the current zoom before calling in.
  */
 
+/**
+ * A component terminal: a point that also has a name in the source.
+ *
+ * Snapping to one is not just about landing on the right pixel — it is what
+ * lets the editor write `(Q1.gate)` instead of a pair of numbers, so the wire
+ * stays attached when the component moves.
+ */
+export interface PinCandidate {
+	at: TikzCoordinate;
+	ref: CoordinateRef;
+}
+
 export interface SnapContext {
 	gridStepCm: number;
 	snapToGrid: boolean;
 	snapToObjects: boolean;
 	/** Endpoints/centers of other objects. */
 	candidates: readonly TikzCoordinate[];
+	/** Named component terminals, which win over a plain nearby point. */
+	pins?: readonly PinCandidate[];
 	/** Snap radius in cm (converted from px by the caller). */
 	toleranceCm: number;
 }
 
 export interface SnapResult {
 	point: TikzCoordinate;
-	kind: 'none' | 'object' | 'grid';
+	kind: 'none' | 'object' | 'grid' | 'pin';
 	/** The candidate that captured the point, for drawing a snap indicator. */
 	target: TikzCoordinate | null;
+	/** Set when a component terminal captured the point. */
+	pin: PinCandidate | null;
 }
 
 function roundTo(value: number, step: number): number {
 	return Math.round(value / step) * step;
 }
 
-/** Snap a raw pointer position: object points win over the grid. */
+/**
+ * Snap a raw pointer position. A component terminal wins over any other
+ * object point, which wins over the grid.
+ *
+ * A pin outranks a plain point because the two are usually in the same place:
+ * a transistor's gate is both a terminal and the end of a drawn lead. Landing
+ * on the lead's endpoint would look identical and write a pair of numbers.
+ */
 export function snapPoint(raw: TikzCoordinate, context: SnapContext): SnapResult {
+	if (context.snapToObjects && context.pins?.length) {
+		let best: PinCandidate | null = null;
+		let bestDistance = Number.POSITIVE_INFINITY;
+		for (const pin of context.pins) {
+			const distance = Math.hypot(raw.x - pin.at.x, raw.y - pin.at.y);
+			if (distance <= context.toleranceCm && distance < bestDistance) {
+				bestDistance = distance;
+				best = pin;
+			}
+		}
+		if (best) {
+			return { point: { ...best.at }, kind: 'pin', target: best.at, pin: best };
+		}
+	}
+
 	if (context.snapToObjects) {
 		let best: TikzCoordinate | null = null;
 		let bestDistance = Number.POSITIVE_INFINITY;
@@ -41,7 +80,7 @@ export function snapPoint(raw: TikzCoordinate, context: SnapContext): SnapResult
 			}
 		}
 		if (best) {
-			return { point: { ...best }, kind: 'object', target: best };
+			return { point: { ...best }, kind: 'object', target: best, pin: null };
 		}
 	}
 
@@ -53,11 +92,11 @@ export function snapPoint(raw: TikzCoordinate, context: SnapContext): SnapResult
 		if (
 			Math.hypot(raw.x - snapped.x, raw.y - snapped.y) <= context.toleranceCm
 		) {
-			return { point: snapped, kind: 'grid', target: null };
+			return { point: snapped, kind: 'grid', target: null, pin: null };
 		}
 	}
 
-	return { point: raw, kind: 'none', target: null };
+	return { point: raw, kind: 'none', target: null, pin: null };
 }
 
 /**

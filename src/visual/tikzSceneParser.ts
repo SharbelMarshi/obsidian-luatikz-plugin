@@ -1,12 +1,21 @@
 import { parsePictureScale, parseLengthCm } from '../latex/tikzStatementGeometry';
-import { IDENTITY_TRANSFORM, parsePictureTransform } from './pictureTransform';
+import {
+	IDENTITY_TRANSFORM,
+	composeTransforms,
+	isIdentityTransform,
+	parsePictureTransform,
+} from './pictureTransform';
 import { compileFunction } from './functionPlot';
+import { NODE_GLYPHS, NODE_PINS } from './circuitSymbolAtlas.generated';
+import { circuitNodeShape } from './sceneGeometry';
 import type {
 	CoordinatePrefix,
+	CoordinateRef,
 	CoordinateToken,
 	LengthToken,
 	NumberToken,
 	PathElement,
+	PictureTransform,
 	SceneDiagnostic,
 	SceneLockedObject,
 	SceneNodeObject,
@@ -16,6 +25,7 @@ import type {
 	SourceSpan,
 	TikzScene,
 } from './sceneTypes';
+import type { TikzCoordinate } from '../utils/coordinatePick';
 
 /**
  * Structural parser for the visual editor.
@@ -31,24 +41,54 @@ import type {
  * tikzStatementGeometry.ts rather than a full grammar-based parse.
  */
 
-/** Path-producing commands whose statements this editor may edit. */
-const EDITABLE_PATH_COMMANDS = new Set(['draw', 'fill', 'filldraw', 'path']);
+/**
+ * Path-producing commands whose statements this editor may edit.
+ *
+ * `\shade`, `\shadedraw` and `\pattern` are here because they are `\path`
+ * with one option implied by the command name — the geometry parser needs no
+ * extra cases, and the implied fill action is modelled in `tikzOptions` so
+ * the canvas and the Style panel agree with what circuitikz will compile.
+ */
+const EDITABLE_PATH_COMMANDS = new Set([
+	'draw', 'fill', 'filldraw', 'path', 'shade', 'shadedraw', 'pattern',
+]);
 
 /** Statement commands recognized by the scanner (superset of editable). */
 const STATEMENT_COMMANDS = new Set([
 	'draw', 'path', 'fill', 'filldraw', 'shade', 'shadedraw', 'pattern',
 	'node', 'coordinate', 'pic', 'clip', 'graph', 'datavisualization',
 	'useasboundingbox',
+	// Not editable, but it has to be *seen*. Left out, `\matrix` produced no
+	// object at all: nothing in the Objects panel, no ghost, no diagnostic —
+	// the user's statement simply was not there as far as the editor was
+	// concerned. The other commands that produce no object (\tikzset, \def,
+	// \newcommand, \tikzstyle) are right to: they declare, they do not draw.
+	'matrix',
 ]);
 
 const BEGIN_PICTURE_RE = /\\begin\s*\{tikzpicture\}/g;
+
+/**
+ * The `scope` environments a statement is nested in, flattened.
+ *
+ * A scope is a transform frame, and the machinery for one already exists —
+ * it is what a picture's own options build. So a scope contributes the same
+ * kind of matrix, composed outwards, and its contents stay editable: the
+ * numbers in the source are in the scope's frame, and that is the frame an
+ * edit patches.
+ */
+interface ScopeFrame {
+	transform: PictureTransform;
+	/** The option that could not be mirrored, when one locks the contents. */
+	locked: string | null;
+}
 
 interface RawStatement {
 	command: string | null;
 	from: number;
 	to: number;
-	/** True when the statement lives inside a scope/nested environment. */
-	inScope: boolean;
+	/** The enclosing scopes, or null at picture level. */
+	scope: ScopeFrame | null;
 }
 
 function isCommentStart(source: string, index: number): boolean {
@@ -177,13 +217,14 @@ function scanForeach(source: string, index: number, end: number): number {
 }
 
 /**
- * Scan the statements between `from` and `to`. Scope environments are entered
- * (their statements are found) but everything inside is flagged `inScope`.
+ * Scan the statements between `from` and `to`, carrying the transform frame
+ * of any enclosing `scope` environments down to each statement.
  */
 function scanStatements(source: string, from: number, to: number): RawStatement[] {
 	const statements: RawStatement[] = [];
+	const scopes: ScopeFrame[] = [];
 	let cursor = from;
-	let scopeDepth = 0;
+	const frame = (): ScopeFrame | null => scopes[scopes.length - 1] ?? null;
 
 	while (cursor < to) {
 		if (isCommentStart(source, cursor)) {
@@ -198,13 +239,35 @@ function scanStatements(source: string, from: number, to: number): RawStatement[
 		const rest = source.slice(cursor, Math.min(cursor + 64, to));
 		const beginScope = /^\\begin\s*\{scope\}/.exec(rest);
 		if (beginScope) {
-			scopeDepth++;
-			cursor += beginScope[0].length;
+			let after = cursor + beginScope[0].length;
+			const afterBegin = skipWhitespaceAndComments(source, after, to);
+			let optionsText = '';
+			if (source[afterBegin] === '[') {
+				const groupEnd = scanBalancedGroup(source, afterBegin, to);
+				optionsText = source.slice(afterBegin + 1, groupEnd - 1);
+				after = groupEnd;
+			}
+			// Style-only options (`thick`, `blue`, `on background layer`) are
+			// not transform keys, so this comes back as the identity and the
+			// contents are editable with no frame at all — the cheaper and
+			// far more common half of scope support.
+			const parsed = parsePictureTransform(optionsText.replace(/\n/g, ' '));
+			const parent = frame();
+			scopes.push({
+				transform: parsed.transform
+					? composeTransforms(parent?.transform ?? IDENTITY_TRANSFORM, parsed.transform)
+					: parent?.transform ?? IDENTITY_TRANSFORM,
+				// A scope this editor cannot mirror locks its contents, the
+				// same refusal a picture option gets — and the lock is
+				// inherited, since an inner scope sits in the outer frame.
+				locked: parent?.locked ?? (parsed.transform ? null : parsed.offending),
+			});
+			cursor = after;
 			continue;
 		}
 		const endScope = /^\\end\s*\{scope\}/.exec(rest);
 		if (endScope) {
-			scopeDepth = Math.max(0, scopeDepth - 1);
+			scopes.pop();
 			cursor += endScope[0].length;
 			continue;
 		}
@@ -215,7 +278,7 @@ function scanStatements(source: string, from: number, to: number): RawStatement[
 			const endRe = new RegExp(`\\\\end\\s*\\{${envName}\\}`);
 			const endMatch = endRe.exec(source.slice(cursor, to));
 			const stmtEnd = endMatch ? cursor + endMatch.index + endMatch[0].length : to;
-			statements.push({ command: `env:${beginOther[1]}`, from: cursor, to: stmtEnd, inScope: scopeDepth > 0 });
+			statements.push({ command: `env:${beginOther[1]}`, from: cursor, to: stmtEnd, scope: frame() });
 			cursor = stmtEnd;
 			continue;
 		}
@@ -229,14 +292,14 @@ function scanStatements(source: string, from: number, to: number): RawStatement[
 
 		if (command === 'foreach') {
 			const stmtEnd = scanForeach(source, cursor + match[0].length, to);
-			statements.push({ command, from: cursor, to: stmtEnd, inScope: scopeDepth > 0 });
+			statements.push({ command, from: cursor, to: stmtEnd, scope: frame() });
 			cursor = stmtEnd;
 			continue;
 		}
 
 		if (STATEMENT_COMMANDS.has(command)) {
 			const stmtEnd = scanToSemicolon(source, cursor + match[0].length, to);
-			statements.push({ command, from: cursor, to: stmtEnd, inScope: scopeDepth > 0 });
+			statements.push({ command, from: cursor, to: stmtEnd, scope: frame() });
 			cursor = stmtEnd;
 			continue;
 		}
@@ -316,6 +379,12 @@ class TokenReader {
 }
 
 /** Parse `(x, y)` with optional `+`/`++` prefix at the reader cursor. */
+/**
+ * `(name)` or `(name.anchor)`. Node names allow the characters TikZ allows in
+ * one; an anchor is a lowercase word, possibly spaced (`in up`, `in 1`).
+ */
+const REF_RE = /^\s*([A-Za-z][A-Za-z0-9 _:-]*?)\s*(?:\.\s*([a-z][a-z0-9 ]*?))?\s*$/;
+
 function readCoordinate(reader: TokenReader): Omit<CoordinateToken, 'resolved'> | null {
 	reader.skipTrivia();
 	const prefixFrom = reader.cursor;
@@ -335,13 +404,49 @@ function readCoordinate(reader: TokenReader): Omit<CoordinateToken, 'resolved'> 
 		return null;
 	}
 	const inner = reader.source.slice(reader.cursor, closeIndex);
-	const match = /^\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*$/.exec(inner);
-	if (!match) {
-		return null;
+	// `(30:2)`, `(90:1.5cm)`: an angle in degrees and a radius. Stored as the
+	// cartesian equivalent so nothing downstream has to know, with the form
+	// remembered so the writer can put it back the way it was found.
+	const polar = /^\s*(-?\d*\.?\d+)\s*:\s*(-?\d*\.?\d+)\s*([a-z]{0,2})\s*$/.exec(inner);
+	if (polar) {
+		const angle = Number.parseFloat(polar[1]);
+		const radiusCm = parseLengthCm(`${polar[2]}${polar[3]}`);
+		if (!Number.isFinite(angle) || radiusCm === null) {
+			return null;
+		}
+		reader.cursor = closeIndex + 1;
+		const radians = (angle * Math.PI) / 180;
+		return {
+			span: { from: parenFrom, to: reader.cursor },
+			prefixSpan: { from: prefixFrom, to: prefixFrom + prefix.length },
+			prefix,
+			x: radiusCm * Math.cos(radians),
+			y: radiusCm * Math.sin(radians),
+			polar: { unit: polar[3] },
+		};
 	}
-	const x = Number.parseFloat(match[1]);
-	const y = Number.parseFloat(match[2]);
-	if (!Number.isFinite(x) || !Number.isFinite(y)) {
+	const match = /^\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*$/.exec(inner);
+	if (match) {
+		const x = Number.parseFloat(match[1]);
+		const y = Number.parseFloat(match[2]);
+		if (!Number.isFinite(x) || !Number.isFinite(y)) {
+			return null;
+		}
+		reader.cursor = closeIndex + 1;
+		return {
+			span: { from: parenFrom, to: reader.cursor },
+			prefixSpan: { from: prefixFrom, to: prefixFrom + prefix.length },
+			prefix,
+			x,
+			y,
+		};
+	}
+	// `(Q1)` or `(Q1.gate)`: a position borrowed from another object. The
+	// numbers are filled in by resolveCoordinateRefs once every node in the
+	// picture has been read, since a reference may point at one declared
+	// further down.
+	const reference = REF_RE.exec(inner);
+	if (!reference) {
 		return null;
 	}
 	reader.cursor = closeIndex + 1;
@@ -349,8 +454,9 @@ function readCoordinate(reader: TokenReader): Omit<CoordinateToken, 'resolved'> 
 		span: { from: parenFrom, to: reader.cursor },
 		prefixSpan: { from: prefixFrom, to: prefixFrom + prefix.length },
 		prefix,
-		x,
-		y,
+		x: 0,
+		y: 0,
+		ref: { node: reference[1], anchor: reference[2]?.trim() ?? null },
 	};
 }
 
@@ -444,6 +550,51 @@ function readBracketArgs(
 
 interface ParsedPath {
 	elements: PathElement[];
+}
+
+/**
+ * Resolve `+`/`++` chains into absolute positions, in place.
+ *
+ * Run twice: once while parsing, when a `(Q1.gate)` reference has no numbers
+ * yet and contributes (0,0), and once more per picture after every node is
+ * known. The second run is what makes a chain *after* a reference land in the
+ * right place — `\draw (Q1.gate) -- ++(0,1);` cannot be resolved until the
+ * pen position at the reference is.
+ *
+ * Returns whether the path had any coordinate at all.
+ */
+export function resolveCoordinateChain(elements: PathElement[]): boolean {
+	let pen = { x: 0, y: 0 };
+	let sawCoord = false;
+	for (const element of elements) {
+		if (element.kind === 'coord') {
+			const token = element.coord;
+			if (token.prefix === '++') {
+				token.resolved = { x: pen.x + token.x, y: pen.y + token.y };
+				pen = token.resolved;
+			} else if (token.prefix === '+') {
+				token.resolved = { x: pen.x + token.x, y: pen.y + token.y };
+			} else {
+				token.resolved = { x: token.x, y: token.y };
+				pen = token.resolved;
+			}
+			sawCoord = true;
+		} else if (element.kind === 'curveTo') {
+			// Control points are absolute or relative to the pen position
+			// before the curve target.
+			for (const control of [element.c1, element.c2]) {
+				if (!control) {
+					continue;
+				}
+				if (control.prefix === '+' || control.prefix === '++') {
+					control.resolved = { x: pen.x + control.x, y: pen.y + control.y };
+				} else {
+					control.resolved = { x: control.x, y: control.y };
+				}
+			}
+		}
+	}
+	return sawCoord;
 }
 
 /**
@@ -730,10 +881,13 @@ function parsePathExpression(
 			continue;
 		}
 
+		const toFrom = reader.cursor;
 		if (reader.eatWord('to')) {
 			// `to` segments, including circuitikz bipoles (`to[R]`) and bends:
-			// the option group is preserved verbatim (inner span), geometry is
-			// approximated as a straight segment between the coordinates.
+			// the option group is preserved verbatim (inner span). A bend is
+			// drawn as the curve it is; anything else is approximated as a
+			// straight segment between the coordinates.
+			const wordTo = reader.cursor;
 			reader.skipTrivia();
 			let optionsSpan: SourceSpan | null = null;
 			if (reader.peek() === '[') {
@@ -741,9 +895,14 @@ function parsePathExpression(
 				const optTo = scanBalancedGroup(source, reader.cursor, end);
 				optionsSpan = { from: optFrom + 1, to: optTo - 1 };
 				reader.cursor = optTo;
+			} else {
+				// No group: rewind the trivia so an inserted `[...]` lands
+				// right after the keyword rather than after the spaces.
+				reader.cursor = wordTo;
 			}
 			elements.push({
 				kind: 'toOp',
+				span: { from: toFrom, to: reader.cursor },
 				optionsSpan,
 				options: optionsSpan ? source.slice(optionsSpan.from, optionsSpan.to) : '',
 			});
@@ -754,37 +913,7 @@ function parsePathExpression(
 		return null;
 	}
 
-	// Resolve `+`/`++` chains into absolute positions.
-	let pen = { x: 0, y: 0 };
-	let sawCoord = false;
-	for (const element of elements) {
-		if (element.kind === 'coord') {
-			const token = element.coord;
-			if (token.prefix === '++') {
-				token.resolved = { x: pen.x + token.x, y: pen.y + token.y };
-				pen = token.resolved;
-			} else if (token.prefix === '+') {
-				token.resolved = { x: pen.x + token.x, y: pen.y + token.y };
-			} else {
-				token.resolved = { x: token.x, y: token.y };
-				pen = token.resolved;
-			}
-			sawCoord = true;
-		} else if (element.kind === 'curveTo') {
-			// Control points are absolute or relative to the pen position
-			// before the curve target.
-			for (const control of [element.c1, element.c2]) {
-				if (!control) {
-					continue;
-				}
-				if (control.prefix === '+' || control.prefix === '++') {
-					control.resolved = { x: pen.x + control.x, y: pen.y + control.y };
-				} else {
-					control.resolved = { x: control.x, y: control.y };
-				}
-			}
-		}
-	}
+	const sawCoord = resolveCoordinateChain(elements);
 	const hasPlot = elements.some(element => element.kind === 'plot');
 	if (!sawCoord && !hasPlot) {
 		return null;
@@ -1022,16 +1151,173 @@ function scanPictures(source: string): ScenePicture[] {
 
 const COMMAND_NAME_RE = /^\\([a-zA-Z@]+)/;
 
+/** Every coordinate token a path object holds, in written order. */
+function pathCoordinates(object: ScenePathObject): CoordinateToken[] {
+	const tokens: CoordinateToken[] = [];
+	for (const element of object.elements) {
+		if (element.kind === 'coord') {
+			tokens.push(element.coord);
+		} else if (element.kind === 'curveTo') {
+			for (const control of [element.c1, element.c2]) {
+				if (control) {
+					tokens.push(control);
+				}
+			}
+		}
+	}
+	return tokens;
+}
+
+/**
+ * Fill in the positions of `(Q1)` and `(Q1.gate)` references.
+ *
+ * A reference can only point at a node in the same picture, so each picture
+ * resolves independently. Nodes come first and may themselves be placed at a
+ * reference (`\node[ground] at (Q1.source) {};`), which is why this iterates:
+ * each pass resolves the references whose targets became known in the last
+ * one, and a chain deeper than the node count cannot exist without a cycle.
+ *
+ * An object whose reference never resolves is replaced by a locked one. That
+ * is the honest outcome: the editor cannot say where the statement draws, and
+ * moving its handles would be moving something it cannot see.
+ */
+function resolveCoordinateRefs(objects: SceneObject[]): SceneObject[] {
+	const refObjects = objects.filter(object => object.type === 'node'
+		? Boolean(object.at.ref)
+		: object.type === 'path' && pathCoordinates(object).some(token => token.ref));
+	if (!refObjects.length) {
+		return objects;
+	}
+
+	const byPicture = new Map<number, Map<string, SceneNodeObject>>();
+	for (const object of objects) {
+		if (object.type !== 'node' || !object.name) {
+			continue;
+		}
+		let names = byPicture.get(object.pictureIndex);
+		if (!names) {
+			names = new Map();
+			byPicture.set(object.pictureIndex, names);
+		}
+		// First declaration wins, as it does in TikZ.
+		if (!names.has(object.name)) {
+			names.set(object.name, object);
+		}
+	}
+
+	const settled = new Set<SceneNodeObject>();
+	for (const object of objects) {
+		if (object.type === 'node' && !object.at.ref) {
+			settled.add(object);
+		}
+	}
+
+	/** The absolute position a reference names, or null while unknown. */
+	const locate = (pictureIndex: number, ref: CoordinateRef): TikzCoordinate | null => {
+		const target = byPicture.get(pictureIndex)?.get(ref.node);
+		if (!target || !settled.has(target)) {
+			return null;
+		}
+		const at = target.at.resolved;
+		if (!ref.anchor) {
+			return at;
+		}
+		const pins = NODE_PINS[NODE_GLYPHS[circuitNodeShape(target.options) ?? ''] ?? ''];
+		const pin = pins?.find(([name]) => name === ref.anchor);
+		// An anchor the editor does not know about — every pgf shape has
+		// `north`, `text`, dozens more, and circuitikz adds its own internals.
+		// Those are real LaTeX and compile; they are just not something the
+		// canvas can place, so the statement stays source-only.
+		return pin ? { x: at.x + pin[1], y: at.y + pin[2] } : null;
+	};
+
+	// Nodes first: a path can only be drawn once the nodes it refers to are
+	// placed, and a node may refer to another node.
+	const nodeRefs = refObjects.filter(
+		(object): object is SceneNodeObject => object.type === 'node',
+	);
+	for (let pass = 0; pass <= nodeRefs.length; pass++) {
+		let progressed = false;
+		for (const node of nodeRefs) {
+			if (settled.has(node) || !node.at.ref) {
+				continue;
+			}
+			const at = locate(node.pictureIndex, node.at.ref);
+			if (at) {
+				node.at.x = at.x;
+				node.at.y = at.y;
+				node.at.resolved = at;
+				settled.add(node);
+				progressed = true;
+			}
+		}
+		if (!progressed) {
+			break;
+		}
+	}
+
+	const unresolved = new Set<SceneObject>();
+	for (const node of nodeRefs) {
+		if (!settled.has(node)) {
+			unresolved.add(node);
+		}
+	}
+	for (const object of refObjects) {
+		if (object.type !== 'path') {
+			continue;
+		}
+		let ok = true;
+		for (const token of pathCoordinates(object)) {
+			if (!token.ref) {
+				continue;
+			}
+			const at = locate(object.pictureIndex, token.ref);
+			if (!at) {
+				ok = false;
+				break;
+			}
+			// A reference is an absolute position, so it is what the `+`/`++`
+			// chain downstream of it measures from.
+			token.x = at.x;
+			token.y = at.y;
+		}
+		if (ok) {
+			resolveCoordinateChain(object.elements);
+		} else {
+			unresolved.add(object);
+		}
+	}
+
+	if (!unresolved.size) {
+		return objects;
+	}
+	return objects.map(object => unresolved.has(object)
+		? {
+			id: object.id,
+			pictureIndex: object.pictureIndex,
+			span: object.span,
+			type: 'locked' as const,
+			reason: 'refers to a coordinate the visual editor cannot resolve',
+			command: object.type === 'locked' ? object.command : object.command,
+		}
+		: object);
+}
+
 export function parseTikzScene(source: string): TikzScene {
 	const pictures = scanPictures(source);
 	const objects: SceneObject[] = [];
 	const diagnostics: SceneDiagnostic[] = [];
+	/** Scope frame per statement id, applied once every object is built. */
+	const scopeOf = new Map<string, PictureTransform>();
 
 	for (const picture of pictures) {
 		const raws = scanStatements(source, picture.bodyFrom, picture.bodyTo);
 		let statementIndex = 0;
 		for (const raw of raws) {
 			const id = `p${picture.index}:s${statementIndex++}`;
+			if (raw.scope) {
+				scopeOf.set(id, raw.scope.transform);
+			}
 			const lock = (reason: string): SceneLockedObject => ({
 				id,
 				pictureIndex: picture.index,
@@ -1047,8 +1333,11 @@ export function parseTikzScene(source: string): TikzScene {
 				objects.push(lock(`the picture's "${option}" option isn't supported by the visual editor`));
 				continue;
 			}
-			if (raw.inScope) {
-				objects.push(lock('inside a scope environment'));
+			if (raw.scope?.locked) {
+				const offending = raw.scope.locked.length > 32
+					? `${raw.scope.locked.slice(0, 32)}…`
+					: raw.scope.locked;
+				objects.push(lock(`the scope's "${offending}" option isn't supported by the visual editor`));
 				continue;
 			}
 			if (raw.command === 'foreach') {
@@ -1091,7 +1380,23 @@ export function parseTikzScene(source: string): TikzScene {
 		}
 	}
 
-	const lockedCount = objects.filter(object => object.type === 'locked').length;
+	// A statement inside a scope draws through that scope's frame. The
+	// coordinates in the source stay in the frame they were written in, so
+	// only geometry composes the two — editing still patches the numbers as
+	// the author wrote them.
+	for (const object of objects) {
+		const scope = scopeOf.get(object.id);
+		if (scope && !isIdentityTransform(scope)) {
+			object.scopeTransform = scope;
+		}
+	}
+
+	// Not in place: references can only be resolved once every node in the
+	// fence has been read, and an unresolvable one turns its statement into a
+	// locked object, which replaces rather than edits it.
+	const resolvedObjects = resolveCoordinateRefs(objects);
+
+	const lockedCount = resolvedObjects.filter(object => object.type === 'locked').length;
 	if (lockedCount) {
 		diagnostics.push({
 			severity: 'info',
@@ -1100,7 +1405,7 @@ export function parseTikzScene(source: string): TikzScene {
 		});
 	}
 
-	return { source, pictures, objects, diagnostics };
+	return { source, pictures, objects: resolvedObjects, diagnostics };
 }
 
 /** The picture that should receive newly drawn objects. */

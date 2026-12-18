@@ -4,7 +4,12 @@ import {
 	type TikzCoordinate,
 	type TikzPtBBox,
 } from '../utils/coordinatePick';
-import { parseOptionStyle } from './tikzOptions';
+import {
+	commandFills,
+	commandImpliedStyle,
+	commandStrokes,
+	parseOptionStyle,
+} from './tikzOptions';
 import { applyColorShade, tikzColorToCss } from './tikzColors';
 import type { ObjectGeometry, ObjectHandle, ScenePrimitive } from './sceneGeometry';
 import { gridLinePositions, type ViewBox } from './editorViewport';
@@ -28,6 +33,12 @@ export const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const HANDLE_SIZE_PX = 12;
 const MIN_STROKE_PX = 1;
+/**
+ * How opaque a fill is drawn on the wireframe. Below 1 on purpose: the canvas
+ * is a working view, and a solid fill that hides the strokes underneath it
+ * makes the thing being edited harder to see than the compiled card does.
+ */
+const WIREFRAME_FILL_ALPHA = 0.85;
 
 export interface RenderContext {
 	doc: Document;
@@ -468,7 +479,13 @@ export function renderObjectGroup(
 
 	const locked = geometry.object.type === 'locked';
 	const options = geometry.object.type === 'locked' ? '' : geometry.object.options;
-	const style = parseOptionStyle(options);
+	const written = parseOptionStyle(options);
+	// `\shade`, `\shadedraw` and `\pattern` carry their fill action in the
+	// command name; options the author wrote win over what it implies.
+	const implied = commandImpliedStyle(
+		geometry.object.type === 'path' ? geometry.object.command : null,
+	);
+	const style = { ...implied, ...written };
 	// `draw=none` suppresses the outline (and its arrow tips); node text keeps
 	// its own color, which `draw=none` does not touch in TikZ either.
 	const strokeNone = style.strokeColor === 'none';
@@ -478,8 +495,11 @@ export function renderObjectGroup(
 	const strokePt = Math.max(widthPt, MIN_STROKE_PX / Math.max(context.pxPerPt, 1e-6));
 
 	const pathCommand = geometry.object.type === 'path' ? geometry.object.command : null;
-	const isFillCommand = pathCommand === 'fill' || pathCommand === 'filldraw';
-	const strokeVisible = pathCommand !== 'fill' && pathCommand !== 'path' && !strokeNone;
+	const isFillCommand = commandFills(pathCommand);
+	// A node (or a locked statement, which has no command) strokes; among
+	// paths, only the ones whose name carries `draw` do — `\shade` and
+	// `\pattern` fill without an outline, the same as `\fill` and `\path`.
+	const strokeVisible = (pathCommand === null || commandStrokes(pathCommand)) && !strokeNone;
 
 	// Fill paint layers: a gradient or solid color first, a pattern tile on
 	// top (TikZ draws `fill=` and `pattern=` as two stacked fill actions).
@@ -512,8 +532,19 @@ export function renderObjectGroup(
 	} else if (style.dash === 'dotted') {
 		group.setAttribute('stroke-dasharray', `${fmt(strokePt)} ${fmt(strokePt * 3)}`);
 	}
-	if (style.opacity !== undefined && Number.isFinite(style.opacity)) {
-		group.setAttribute('opacity', String(style.opacity));
+	// Outline and interior carry their own alpha, with TikZ's combined
+	// `opacity=` as the fallback for both. Applied as stroke-opacity rather
+	// than a group opacity so the two really are independent.
+	const alpha = (specific: number | undefined): number => {
+		const value = specific ?? style.opacity;
+		return value !== undefined && Number.isFinite(value)
+			? Math.max(0, Math.min(1, value))
+			: 1;
+	};
+	const strokeAlpha = alpha(style.strokeOpacity);
+	const fillAlpha = alpha(style.fillOpacity);
+	if (strokeAlpha < 1) {
+		group.setAttribute('stroke-opacity', String(strokeAlpha));
 	}
 	if (locked) {
 		group.classList.add('luatikz-ve-object-locked');
@@ -523,13 +554,17 @@ export function renderObjectGroup(
 	if (fillPaints.length) {
 		const fillTargets = new Set(['rect', 'circle']);
 		const pathD = closedFillPathD(geometry.primitives);
+		// WIREFRAME_FILL_ALPHA keeps what is underneath faintly visible on the
+		// canvas; the object's own fill opacity multiplies into it, so a
+		// translucent fill reads as translucent here too.
+		const paintAlpha = String(WIREFRAME_FILL_ALPHA * fillAlpha);
 		for (const paint of fillPaints) {
 			if (pathD) {
 				group.appendChild(svgEl(doc, 'path', {
 					d: pathD,
 					fill: paint,
 					'fill-rule': 'evenodd',
-					'fill-opacity': '0.85',
+					'fill-opacity': paintAlpha,
 					stroke: 'none',
 				}));
 			}
@@ -540,7 +575,7 @@ export function renderObjectGroup(
 				const el = primitiveToSvg(context, primitive);
 				if (el) {
 					el.setAttribute('fill', paint);
-					el.setAttribute('fill-opacity', '0.85');
+					el.setAttribute('fill-opacity', paintAlpha);
 					el.setAttribute('stroke', 'none');
 					group.appendChild(el);
 				}
@@ -556,6 +591,12 @@ export function renderObjectGroup(
 		if (primitive.kind === 'nodeMark') {
 			el.setAttribute('fill', textCss);
 			el.setAttribute('stroke', 'none');
+			// Node text is painted in the stroke color, so it follows the
+			// stroke's alpha — `stroke-opacity` on the group does not reach a
+			// filled glyph.
+			if (strokeAlpha < 1) {
+				el.setAttribute('fill-opacity', String(strokeAlpha));
+			}
 		}
 		group.appendChild(el);
 	}

@@ -129,4 +129,35 @@ assert(rtlNorm.addToPreamble.includes('\\newcommand{\\ar}[1]{#1}'), 'RTL test mu
 assert(rtlNorm.tex.includes('\\he{עברית}'), 'RTL test must preserve \\he macro in body');
 assert(rtlNorm.hebrewNote, 'RTL test must set fallback note');
 
+/**
+ * circuitikz is loaded from what the body uses, and the visual editor's
+ * circuit tools are the main thing that produces such bodies. The "Dot
+ * (junction)" tool writes `\node[circ] at (…) {};`, which the detector used
+ * to miss entirely — a picture whose only circuit element was a junction dot
+ * rendered on mobile with no circuitikz and died on an unknown `circ` shape.
+ * The two negative cases are the reason the shape is not matched with a bare
+ * \b word boundary: `circle` and `background` must stay plain TikZ.
+ */
+const loadsCircuitikz = statement => Object.keys(
+	normalizeForTikzJax(`\\begin{tikzpicture}\n${statement}\n\\end{tikzpicture}`, '').texPackages,
+).includes('circuitikz');
+
+for (const [statement, expected, label] of [
+	[String.raw`\node[circ] at (1,1) {};`, true, 'junction dot'],
+	[String.raw`\node[ocirc] at (1,1) {};`, true, 'open junction dot'],
+	[String.raw`\node[ground] at (1,1) {};`, true, 'ground'],
+	[String.raw`\node[draw, circ] at (1,1) {};`, true, 'dot after another option'],
+	[String.raw`\node[ground, anchor=north] at (1,1) {};`, true, 'ground before another option'],
+	[String.raw`\draw (0,0) to[R] (2,0);`, true, 'bipole'],
+	[String.raw`\begin{circuitikz}\end{circuitikz}`, true, 'explicit environment'],
+	[String.raw`\node[circle] at (1,1) {x};`, false, 'plain circle shape'],
+	[String.raw`\node[background] at (1,1) {x};`, false, 'the word background'],
+	[String.raw`\draw (0,0) -- (1,1);`, false, 'plain draw'],
+]) {
+	assert(
+		loadsCircuitikz(statement) === expected,
+		`${label}: expected circuitikz ${expected ? 'loaded' : 'absent'} for ${statement}`,
+	);
+}
+
 console.log('TikZJax normalization tests passed.');

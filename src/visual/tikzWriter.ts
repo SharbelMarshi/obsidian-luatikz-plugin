@@ -4,7 +4,10 @@ import { applyStyleEdit, type StyleEdit } from './tikzOptions';
 import { applySourcePatches } from './sourcePatches';
 import { statementInsertionPoint } from './tikzSceneParser';
 import type {
+	AnchoredPoint,
+	CoordinateRef,
 	CoordinateToken,
+	PolarForm,
 	LengthToken,
 	NumberToken,
 	ObjectStyle,
@@ -33,9 +36,36 @@ export function formatTikzNumber(value: number, decimals = 2): string {
 	return String(normalized);
 }
 
-/** `(x, y)` in the same shape the coordinate picker inserts. */
-export function formatPoint(point: TikzCoordinate): string {
-	return formatTikzCoordinate(point);
+/**
+ * `(angle:radius)` for a point that was written in polar form.
+ *
+ * A diagram that uses polar coordinates uses them for a reason — points on a
+ * circle, spokes of a wheel — and rewriting a dragged one as `(1.73, 1.00)`
+ * destroys that. The angle is normalised into [0, 360) so a drag never leaves
+ * `(-270:1)` behind.
+ */
+export function formatPolar(point: TikzCoordinate, form: PolarForm): string {
+	const radiusCm = Math.hypot(point.x, point.y);
+	const degrees = (Math.atan2(point.y, point.x) * 180) / Math.PI;
+	const angle = formatTikzNumber(((degrees % 360) + 360) % 360, 1);
+	return `(${angle}:${formatTikzNumber(cmToLengthValue(radiusCm, form.unit))}${form.unit})`;
+}
+
+/** `(Q1)` or `(Q1.gate)` — how a terminal is named in TikZ. */
+export function formatCoordinateRef(ref: CoordinateRef): string {
+	return ref.anchor ? `(${ref.node}.${ref.anchor})` : `(${ref.node})`;
+}
+
+/**
+ * `(x, y)` in the same shape the coordinate picker inserts — or the terminal's
+ * name, when the point is anchored to one.
+ *
+ * Every statement in this module formats its points through here, so an
+ * anchored endpoint is written as a reference wherever one is legal without
+ * each generator having to know about it.
+ */
+export function formatPoint(point: AnchoredPoint): string {
+	return point.ref ? formatCoordinateRef(point.ref) : formatTikzCoordinate(point);
 }
 
 /** Convert a cm value into a length literal in `unit` (empty unit = cm). */
@@ -83,8 +113,15 @@ export function buildOptionsPrefix(style: ObjectStyle, extraTokens: string[] = [
 	if (style.dash && style.dash !== 'solid') {
 		edit.dash = style.dash;
 	}
-	if (style.opacity !== undefined && style.opacity < 1) {
-		edit.opacity = style.opacity;
+	// The combined `opacity=` shorthand is expanded into the two halves the
+	// editor models, so a copied style survives as the same two keys.
+	const strokeOpacity = style.strokeOpacity ?? style.opacity;
+	const fillOpacity = style.fillOpacity ?? style.opacity;
+	if (strokeOpacity !== undefined && strokeOpacity < 1) {
+		edit.strokeOpacity = strokeOpacity;
+	}
+	if (fillOpacity !== undefined && fillOpacity < 1) {
+		edit.fillOpacity = fillOpacity;
 	}
 	if (style.roundedCorners) {
 		edit.roundedCorners = true;
@@ -100,15 +137,69 @@ export function buildOptionsPrefix(style: ObjectStyle, extraTokens: string[] = [
 }
 
 export function generateLine(
-	a: TikzCoordinate,
-	b: TikzCoordinate,
+	a: AnchoredPoint,
+	b: AnchoredPoint,
 	style: ObjectStyle,
 ): string {
 	return `\\draw${buildOptionsPrefix(style)} ${formatPoint(a)} -- ${formatPoint(b)};`;
 }
 
+/**
+ * One axis of a coordinate frame: an arrow with a label at its tip.
+ *
+ * `\draw[->] (-0.4,0) -- (4,0) node[right] {$x$};` — the plainest TikZ there
+ * is, two of which are what everybody retypes at the top of a plot. Not a
+ * pgfplots `axis` environment: that brings its own package, its own
+ * coordinate system and a wrapper this editor could only treat as
+ * source-only, where these two statements stay draggable like any other
+ * line.
+ *
+ * The head is part of what an axis is, so it is set here rather than taken
+ * from the panel.
+ */
+export function generateAxis(
+	from: AnchoredPoint,
+	to: AnchoredPoint,
+	label: string,
+	anchor: 'right' | 'left' | 'above' | 'below',
+	style: ObjectStyle,
+): string {
+	const node = label ? ` node[${anchor}] {$${label}$}` : '';
+	const options = buildOptionsPrefix({ ...style, arrows: '->' });
+	return `\\draw${options} ${formatPoint(from)} -- ${formatPoint(to)}${node};`;
+}
+
+
+/**
+ * A curved connector: `\draw (a) to[bend left=30] (b);`.
+ *
+ * `to[bend …]` rather than an explicit `.. controls ..`: it is what someone
+ * writing this by hand would use, it survives moving either endpoint without
+ * the control points drifting, and the bend stays a number anyone can edit.
+ * Positive angles bend to the left of the direction of travel.
+ */
+export function generateBend(
+	a: AnchoredPoint,
+	b: AnchoredPoint,
+	bendDeg: number,
+	style: ObjectStyle,
+): string {
+	const option = formatBendOption(bendDeg);
+	return `\\draw${buildOptionsPrefix(style)} ${formatPoint(a)} to${option} ${formatPoint(b)};`;
+}
+
+/** `[bend left=30]`, or an empty string for a straight segment. */
+export function formatBendOption(bendDeg: number): string {
+	const rounded = Math.round(bendDeg * 10) / 10;
+	if (!Number.isFinite(rounded) || rounded === 0) {
+		return '';
+	}
+	const side = rounded > 0 ? 'left' : 'right';
+	return `[bend ${side}=${formatTikzNumber(Math.abs(rounded), 1)}]`;
+}
+
 export function generatePolyline(
-	points: readonly TikzCoordinate[],
+	points: readonly AnchoredPoint[],
 	closed: boolean,
 	style: ObjectStyle,
 ): string {
@@ -163,7 +254,7 @@ export function generateGridPath(
 }
 
 export function generateNode(
-	at: TikzCoordinate,
+	at: AnchoredPoint,
 	text: string,
 	math: boolean,
 	style: ObjectStyle,
@@ -174,21 +265,49 @@ export function generateNode(
 
 /** circuitikz bipole between two points: `\draw (a) to[R] (b);`. */
 export function generateCircuitComponent(
-	a: TikzCoordinate,
-	b: TikzCoordinate,
+	a: AnchoredPoint,
+	b: AnchoredPoint,
 	bipole: string,
 	style: ObjectStyle,
 ): string {
 	return `\\draw${buildOptionsPrefix(style)} ${formatPoint(a)} to[${bipole}] ${formatPoint(b)};`;
 }
 
-/** circuitikz point symbol (`ground`, `circ` junction dot): an empty node. */
+/**
+ * circuitikz point symbol (`ground`, `circ` junction dot, a transistor): an
+ * empty node, optionally named.
+ *
+ * The name is what makes the symbol wirable. `(Q1.gate)` needs a `Q1`, so a
+ * component placed without a name can never be attached to — which is why the
+ * editor allocates one at placement time rather than when a wire first wants
+ * it (renaming after the fact would mean rewriting every reference).
+ */
 export function generateCircuitNode(
-	at: TikzCoordinate,
+	at: AnchoredPoint,
 	shape: string,
 	style: ObjectStyle,
+	name?: string,
 ): string {
-	return `\\node${buildOptionsPrefix(style, [shape])} at ${formatPoint(at)} {};`;
+	const named = name ? ` (${name})` : '';
+	return `\\node${buildOptionsPrefix(style, [shape])}${named} at ${formatPoint(at)} {};`;
+}
+
+/**
+ * The first free `<prefix><n>` in a fence body.
+ *
+ * Tested against the raw source, not the parsed objects: a name can also come
+ * from a `\coordinate`, or from a statement the editor keeps locked and never
+ * modelled, and reusing one of those would silently re-point someone else's
+ * reference.
+ */
+export function nextNodeName(source: string, prefix: string): string {
+	for (let index = 1; index <= 999; index += 1) {
+		const name = `${prefix}${index}`;
+		if (!new RegExp(`\\(\\s*${name}\\s*[).]`).test(source)) {
+			return name;
+		}
+	}
+	return `${prefix}${Math.floor(Math.random() * 1e6)}`;
 }
 
 /** circuitikz ground symbol: an empty node with the `ground` shape. */
@@ -198,7 +317,7 @@ export function generateGroundNode(at: TikzCoordinate, style: ObjectStyle): stri
 
 /** Multi-segment cubic path: `(p0) .. controls (c) and (c) .. (p1) …`. */
 export function generateCurvePath(
-	points: readonly TikzCoordinate[],
+	points: readonly AnchoredPoint[],
 	controls: ReadonlyArray<{ c1: TikzCoordinate; c2: TikzCoordinate }>,
 	style: ObjectStyle,
 ): string {
@@ -274,13 +393,24 @@ export function diamondPoints(
 /** Rewrite one coordinate token so it resolves to `target` (pre-scale cm). */
 export function coordinateTokenPatch(
 	token: CoordinateToken,
-	target: TikzCoordinate,
+	target: AnchoredPoint,
 	/** Pen position the token's `+`/`++` prefix is measured from. */
 	base: TikzCoordinate,
 ): SourcePatch {
+	// A reference has no numeric value to offset, so it can only replace an
+	// absolute token. A `+`/`++` token keeps its relative form and falls back
+	// to numbers — dropping the prefix there would move every point after it.
+	if (target.ref && token.prefix === '') {
+		return { oldSpan: token.span, replacement: formatCoordinateRef(target.ref) };
+	}
 	const value = token.prefix === ''
 		? target
 		: { x: target.x - base.x, y: target.y - base.y };
+	// A point written in polar form is rewritten in polar form, whether it is
+	// absolute or an offset — `++(30:1)` is as deliberate as `(30:1)`.
+	if (token.polar) {
+		return { oldSpan: token.span, replacement: formatPolar(value, token.polar) };
+	}
 	return {
 		oldSpan: token.span,
 		replacement: formatPoint({ x: round2(value.x), y: round2(value.y) }),
@@ -357,12 +487,25 @@ export function translateObjectPatches(
 		if (token.prefix !== '') {
 			return;
 		}
+		// An anchored point is left exactly as written. Resolving it to
+		// numbers here would be a silent disconnection — the wire looks the
+		// same until the component is moved and no longer takes it along.
+		//
+		// It is also the only answer that gets a group move right: select a
+		// transistor and its wire together and the anchored end follows the
+		// transistor by itself, so offsetting it as well would move it twice.
+		// A lone wire's pinned end instead stays put while the rest moves,
+		// which is what an attachment looks like. Dragging that endpoint is
+		// how you detach it.
+		if (token.ref) {
+			return;
+		}
+		const moved = { x: token.x + dxCm, y: token.y + dyCm };
 		patches.push({
 			oldSpan: token.span,
-			replacement: formatPoint({
-				x: round2(token.x + dxCm),
-				y: round2(token.y + dyCm),
-			}),
+			replacement: token.polar
+				? formatPolar(moved, token.polar)
+				: formatPoint({ x: round2(moved.x), y: round2(moved.y) }),
 		});
 	};
 
@@ -466,6 +609,190 @@ export function translatedStatementText(
 	return applied.kind === 'success' ? applied.source : statement;
 }
 
+/** The whole lines a statement occupies, including its trailing newline. */
+function statementLines(source: string, object: SceneObject): { from: number; to: number } {
+	const from = source.lastIndexOf('\n', object.span.from - 1) + 1;
+	const newline = source.indexOf('\n', Math.max(object.span.to - 1, 0));
+	return { from, to: newline < 0 ? source.length : newline + 1 };
+}
+
+/**
+ * Move one or more statements to the front or the back of their picture.
+ *
+ * In TikZ z-order *is* statement order — the last thing drawn is on top — so
+ * this is a reordering of lines rather than a property to set. Which makes it
+ * unusually cheap here: the span-based patcher moves each statement's text
+ * verbatim, comments on the line and all, and nothing else in the fence
+ * shifts.
+ *
+ * `objects` and `siblings` must both be in source order, and `siblings` must
+ * be the whole picture's objects. The moved statements keep their relative
+ * order. Returns no patches when they are already where they are being sent,
+ * or when there is nothing left to move past.
+ */
+export function reorderObjectsPatches(
+	source: string,
+	objects: readonly SceneObject[],
+	siblings: readonly SceneObject[],
+	to: 'front' | 'back',
+): SourcePatch[] {
+	const moving = new Set(objects.map(object => object.id));
+	const others = siblings.filter(sibling => !moving.has(sibling.id));
+	if (!objects.length || !others.length) {
+		return [];
+	}
+	// Already in place: the moved statements are the last (front) or first
+	// (back) run of the picture, so reordering would be a no-op edit.
+	const tail = siblings.slice(-objects.length);
+	const head = siblings.slice(0, objects.length);
+	const inPlace = (run: readonly SceneObject[]) =>
+		run.length === objects.length && run.every(object => moving.has(object.id));
+	if (inPlace(to === 'front' ? tail : head)) {
+		return [];
+	}
+
+	const neighbour = to === 'front' ? others[others.length - 1] : others[0];
+	const insertAt = to === 'front'
+		? statementLines(source, neighbour).to
+		: statementLines(source, neighbour).from;
+
+	const removals: SourcePatch[] = [];
+	let body = '';
+	for (const object of objects) {
+		const lines = statementLines(source, object);
+		const text = source.slice(lines.from, lines.to);
+		// A statement at the end of a fence may have no trailing newline; one
+		// is added when it moves up, and removed from whatever it displaces.
+		body += text.endsWith('\n') ? text : `${text}\n`;
+		removals.push({ oldSpan: lines, replacement: '' });
+	}
+	return [
+		...removals,
+		{ oldSpan: { from: insertAt, to: insertAt }, replacement: body },
+	].sort((one, other) => one.oldSpan.from - other.oldSpan.from);
+}
+
+/** Move a single statement to the front or the back of its picture. */
+export function reorderObjectPatches(
+	source: string,
+	object: SceneObject,
+	siblings: readonly SceneObject[],
+	to: 'front' | 'back',
+): SourcePatch[] {
+	return reorderObjectsPatches(source, [object], siblings, to);
+}
+
+/**
+ * The path command to use once a statement's fill mode changes.
+ *
+ * `\shade`, `\shadedraw` and `\pattern` carry their fill action in the
+ * command name, so switching one of them to a solid fill (or a solid fill to
+ * a gradient) is a change to the command, not just to the options. Commands
+ * that imply nothing about the fill — `\draw`, `\fill`, `\filldraw`,
+ * `\path` — are left exactly as the author wrote them; the option carries
+ * the change, and `\fill[shading=axis]` is valid TikZ.
+ *
+ * Returns null when nothing needs to change.
+ */
+export function fillModeCommand(
+	command: string,
+	mode: 'solid' | 'shading' | 'pattern',
+): string | null {
+	// `top color=`/`pattern=` and friends set the fill action themselves, so
+	// the replacement only has to say whether the path is stroked.
+	switch (command) {
+		case 'shade':
+			return mode === 'shading' ? null : 'fill';
+		case 'shadedraw':
+			return mode === 'shading' ? null : 'filldraw';
+		case 'pattern':
+			return mode === 'pattern' ? null : 'fill';
+		default:
+			return null;
+	}
+}
+
+/** Replace a statement's command word, keeping everything else. */
+export function commandRewritePatches(
+	object: SceneObject,
+	command: string,
+): SourcePatch[] {
+	if (object.type === 'locked' || !object.command || object.command === command) {
+		return [];
+	}
+	const from = object.span.from + 1; // past the backslash
+	return [{
+		oldSpan: { from, to: from + object.command.length },
+		replacement: command,
+	}];
+}
+
+/** `bend left=…` / `bend right=…` anywhere in a `to` option group. */
+const BEND_TOKEN_RE = /\s*,?\s*\bbend\s+(?:left|right)\s*(?:=\s*-?\d+(?:\.\d+)?)?/g;
+
+/**
+ * Set (or clear) the bend on every `to` segment of a path.
+ *
+ * Only the bend token is touched: a `to[bend left=20, red]` keeps its color,
+ * and a `to` with no option group at all grows one. Zero removes the bend
+ * and, with it, an option group that held nothing else — the statement comes
+ * back to the plain `to` it would have been written as.
+ */
+export function setBendPatches(
+	source: string,
+	object: SceneObject,
+	bendDeg: number,
+): SourcePatch[] {
+	if (object.type !== 'path') {
+		return [];
+	}
+	const option = formatBendOption(bendDeg);
+	const token = option.slice(1, -1); // `bend left=30`
+	const patches: SourcePatch[] = [];
+	for (const element of object.elements) {
+		if (element.kind !== 'toOp') {
+			continue;
+		}
+		if (!element.optionsSpan) {
+			if (token) {
+				patches.push({
+					oldSpan: { from: element.span.to, to: element.span.to },
+					replacement: option,
+				});
+			}
+			continue;
+		}
+		const rest = element.options.replace(BEND_TOKEN_RE, '').replace(/^\s*,\s*/, '').trim();
+		const inner = token ? (rest ? `${token}, ${rest}` : token) : rest;
+		// An option group emptied of its bend goes away with it.
+		const span = inner
+			? element.optionsSpan
+			: { from: element.optionsSpan.from - 1, to: element.optionsSpan.to + 1 };
+		if (source.slice(span.from, span.to) !== inner) {
+			patches.push({ oldSpan: span, replacement: inner });
+		}
+	}
+	return patches;
+}
+
+/** The bend a path's first `to` segment carries, in degrees; 0 when straight. */
+export function pathBendDeg(object: SceneObject): number {
+	if (object.type !== 'path') {
+		return 0;
+	}
+	for (const element of object.elements) {
+		if (element.kind !== 'toOp') {
+			continue;
+		}
+		const match = /\bbend\s+(left|right)\s*(?:=\s*(-?\d+(?:\.\d+)?))?/.exec(element.options);
+		if (match) {
+			const magnitude = match[2] === undefined ? 30 : Number.parseFloat(match[2]);
+			return match[1] === 'left' ? magnitude : -magnitude;
+		}
+	}
+	return 0;
+}
+
 /** Insert a copy of `object`, offset by (dx, dy), right below it. */
 export function duplicateObjectPatches(
 	source: string,
@@ -482,29 +809,6 @@ export function duplicateObjectPatches(
 	return [{
 		oldSpan: { from: insertAt, to: insertAt },
 		replacement: `\n${indent}${copy}`,
-	}];
-}
-
-/**
- * Insert a generated statement on its own line right before `anchor`, taking
- * the anchor's indentation. Used by the painter: a region fill written before
- * the strokes that bound it keeps those strokes painted on top.
- */
-export function insertStatementBeforePatches(
-	source: string,
-	anchor: SceneObject,
-	statementText: string,
-): SourcePatch[] {
-	const lineStart = source.lastIndexOf('\n', anchor.span.from - 1) + 1;
-	const indentMatch = /^[ \t]*/.exec(source.slice(lineStart, anchor.span.from));
-	const indent = indentMatch ? indentMatch[0] : '';
-	const indented = statementText
-		.split('\n')
-		.map((line, index) => (index === 0 ? line : `${indent}${line}`))
-		.join('\n');
-	return [{
-		oldSpan: { from: lineStart, to: lineStart },
-		replacement: `${indent}${indented}\n`,
 	}];
 }
 

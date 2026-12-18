@@ -86,6 +86,51 @@ export function fitViewBox(
 	return clampViewBox(matchAspect(box, aspect));
 }
 
+/**
+ * Pan — never zoom — the minimum amount that brings `bounds` inside the view
+ * with a margin. Bounds wider or taller than the view are centered on that
+ * axis instead.
+ *
+ * Keyboard selection needs this: Tabbing to an object off-screen has to show
+ * it, but changing the zoom under the user as a side effect of moving the
+ * selection is disorienting.
+ */
+export function revealViewBox(
+	box: ViewBox,
+	bounds: CmBounds,
+	marginCm = 0.5,
+): ViewBox {
+	const margin = marginCm * PT_PER_CM;
+	// viewBox is pt with Y down, so cm maxY is the top edge.
+	const topLeft = cmToViewBoxPoint({ x: bounds.minX, y: bounds.maxY });
+	const bottomRight = cmToViewBoxPoint({ x: bounds.maxX, y: bounds.minY });
+	const target = {
+		left: topLeft.x - margin,
+		right: bottomRight.x + margin,
+		top: topLeft.y - margin,
+		bottom: bottomRight.y + margin,
+	};
+	const shift = (
+		low: number, high: number, origin: number, span: number,
+	): number => {
+		if (high - low > span) {
+			return (low + high) / 2 - (origin + span / 2);
+		}
+		if (low < origin) {
+			return low - origin;
+		}
+		if (high > origin + span) {
+			return high - (origin + span);
+		}
+		return 0;
+	};
+	return {
+		...box,
+		x: box.x + shift(target.left, target.right, box.x, box.w),
+		y: box.y + shift(target.top, target.bottom, box.y, box.h),
+	};
+}
+
 export function clampViewBox(box: ViewBox): ViewBox {
 	const aspect = box.w / box.h;
 	let { w } = box;

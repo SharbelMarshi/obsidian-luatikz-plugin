@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Generates generated/tikzjaxTexAssets.ts from node_modules, type-checks
+      # with tsc -noEmit, bundles, then validates the bundle. Covers the whole
+      # "does this still ship" question in one step.
+      - name: Build
+        run: npm run build
+
+      # test-lualatex-compile.mjs skips itself when LuaLaTeX is absent, so the
+      # suite is green on a runner with no TeX distribution. The other
+      # scripts bundle the real src/ modules and run everywhere. One of them,
+      # test-unused-exports.mjs, is the dead-code check: an exported function
+      # nothing calls fails the build rather than accumulating.
+      - name: Test
+        run: npm test
+
+      # The three files Obsidian actually installs. A build that cannot produce
+      # them is a failed build even if esbuild exited 0.
+      - name: Check release artifacts exist
+        run: |
+          for file in main.js manifest.json styles.css; do
+            test -s "$file" || { echo "::error::$file missing or empty after build"; exit 1; }
+          done
+          echo "main.js: $(wc -c < main.js) bytes"
+
+      # manifest.json, package.json and versions.json drift apart easily, and
+      # Obsidian reads the manifest while the plugin registry reads versions.
+      - name: Check version consistency
+        run: |
+          manifest=$(node -p "require('./manifest.json').version")
+          package=$(node -p "require('./package.json').version")
+          min=$(node -p "require('./manifest.json').minAppVersion")
+          echo "manifest=$manifest package=$package minAppVersion=$min"
+          test "$manifest" = "$package" || { echo "::error::manifest.json ($manifest) and package.json ($package) disagree"; exit 1; }
+          node -e "
+            const v = require('./versions.json');
+            const m = require('./manifest.json');
+            if (v[m.version] !== m.minAppVersion) {
+              console.error(\`::error::versions.json[\${m.version}] is \${v[m.version]}, manifest minAppVersion is \${m.minAppVersion}\`);
+              process.exit(1);
+            }
+          "

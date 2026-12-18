@@ -132,24 +132,6 @@ function isCursorInsideBlock(editor: Editor, block: TikzBlock): boolean {
 	return cursor.line > block.startLine && cursor.line < block.endLine;
 }
 
-/** Current block when cursor is inside; otherwise reuse pin only during transient focus loss. */
-export function resolveTikzBlock(
-	editor: Editor,
-	pinned: TikzBlock | null,
-	allowPinnedFallback = false,
-): TikzBlock | null {
-	const current = getCurrentTikzBlock(editor);
-	if (current) {
-		return current;
-	}
-	if (!pinned || !allowPinnedFallback) {
-		return null;
-	}
-	if (!isCursorInsideBlock(editor, pinned)) {
-		return null;
-	}
-	return revalidateTikzBlock(editor, pinned);
-}
 
 export class InlinePreviewManager {
 	enabled = false;

@@ -970,6 +970,80 @@
   flex: 0 0 auto;
 }
 
+/*
+ * Circuit components menu. The shapes menu is a short list, so it is a plain
+ * column; the circuit menu holds a couple of hundred components, so it gets a
+ * search box, category headings, and a two-column grid of labelled buttons.
+ */
+.luatikz-ve-circuit-menu {
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+}
+
+.luatikz-ve-circuit-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px;
+  background: var(--background-primary);
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.luatikz-ve-circuit-search-input {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 0.85em;
+  background: var(--background-modifier-form-field);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  color: var(--text-normal);
+}
+
+.luatikz-ve-circuit-list {
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.luatikz-ve-circuit-heading {
+  padding: 6px 6px 2px;
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.luatikz-ve-circuit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+}
+
+/* Recents are ordered by `order`, which a grid honours. */
+.luatikz-ve-circuit-section .luatikz-ve-circuit-grid > .luatikz-ve-shape-item {
+  min-width: 0;
+}
+
+/* A label is the only thing telling two similar symbols apart, so it must not
+   be clipped to nothing — but it must not widen the menu either. */
+.luatikz-ve-circuit-menu .luatikz-ve-shape-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.luatikz-ve-circuit-menu.is-empty .luatikz-ve-circuit-list::after {
+  display: block;
+  padding: 10px 8px;
+  font-size: 0.82em;
+  color: var(--text-muted);
+  content: 'No component matches.';
+}
+
 .luatikz-ve-toolgroup,
 .luatikz-ve-actiongroup {
   display: flex;
@@ -1155,6 +1229,149 @@ button.luatikz-ve-swatch-none {
   cursor: pointer;
 }
 
+/* The three swatch bands stack; each wraps on its own so the palette never
+   reflows into the basic row and shift colors under the pointer. */
+.luatikz-ve-swatch-bands {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* The sixteen swatches: a fixed eight-column grid, so the two rows line up
+   and a well never moves under the pointer as the panel is resized. */
+.luatikz-ve-swatches-palette {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 4px;
+}
+
+.luatikz-ve-swatches-palette button.luatikz-ve-swatch {
+  width: auto;
+  height: 22px;
+}
+
+/* Label, "default" well and "none" well on one line above the picker. */
+.luatikz-ve-colorhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.luatikz-ve-colorhead .luatikz-ve-props-label {
+  flex: 1 1 auto;
+  margin-bottom: 0;
+}
+
+/* --- inline color picker ---------------------------------------------------- */
+
+.luatikz-ve-colorpicker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.luatikz-ve-colorpicker.is-disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+/* Saturation left→right, brightness top→bottom, over the hue. Three stacked
+   gradients: no canvas, nothing to repaint when the hue moves. */
+.luatikz-ve-colorpicker-area {
+  position: relative;
+  height: 72px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--luatikz-picker-hue, #ff0000);
+  background-image:
+    linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0) 100%),
+    linear-gradient(to right, #fff 0%, rgba(255, 255, 255, 0) 100%);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.luatikz-ve-colorpicker-area:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+
+.luatikz-ve-colorpicker-thumb {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  background: var(--luatikz-swatch, transparent);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.luatikz-ve-colorpicker.is-active .luatikz-ve-colorpicker-thumb {
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 0 0 4px var(--interactive-accent);
+}
+
+.luatikz-ve-colorpicker-sliders {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+input.luatikz-ve-colorpicker-hue {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border-radius: 7px;
+  background: linear-gradient(
+    to right,
+    #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%
+  );
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+input.luatikz-ve-colorpicker-hue::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+input.luatikz-ve-colorpicker-hex {
+  flex: 0 0 86px;
+  width: 86px;
+  height: 22px;
+  padding: 0 4px;
+  font-family: var(--font-monospace);
+  font-size: 0.74em;
+  text-align: center;
+}
+
+/* "In this diagram" collapses to nothing until the fence declares a color. */
+.luatikz-ve-swatches-diagram {
+  padding-top: 2px;
+}
+
+.luatikz-ve-swatches-diagram.is-empty {
+  display: none;
+}
+
+/* A rounded well marks a color that came from the document rather than a
+   fixed band, so the two are never confused at a glance. */
+button.luatikz-ve-swatch-diagram {
+  border-radius: 50%;
+}
+
 button.luatikz-ve-swatch.is-active,
 .luatikz-ve-swatch-custom.is-active {
   outline: 2px solid var(--interactive-accent);
@@ -1172,6 +1389,13 @@ button.luatikz-ve-swatch:disabled,
   margin-top: -2px;
 }
 
+/* Each opacity slider belongs to the color above it, so it is pulled up
+   against that color's Shade row and the pair reads as one block. */
+.luatikz-ve-props-opacityrow {
+  margin-top: -4px;
+  margin-bottom: 10px;
+}
+
 .luatikz-ve-props-shaderow .luatikz-ve-props-label {
   flex: 0 0 auto;
 }
@@ -1185,6 +1409,30 @@ button.luatikz-ve-swatch:disabled,
 /* Compact color rows for gradient endpoints and pattern color. */
 .luatikz-ve-props-minicolor .luatikz-ve-swatch-custom {
   width: 44px;
+}
+
+/* The palette strip on a mini row: one line of smaller wells that wraps
+   after the free input rather than pushing it off the row. */
+.luatikz-ve-swatches-mini {
+  flex: 1 1 100%;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.luatikz-ve-swatches-mini button.luatikz-ve-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+}
+
+.luatikz-ve-props-minicolor {
+  flex-wrap: wrap;
+}
+
+/* A cleared mini color dims its wells too, so "no color" reads as one state
+   rather than an empty input beside a live-looking palette. */
+.luatikz-ve-props-minicolor.is-clear .luatikz-ve-swatches-mini {
+  opacity: 0.55;
 }
 
 .luatikz-ve-props-minicolor.is-clear .luatikz-ve-swatch-custom {
@@ -1613,6 +1861,17 @@ button.luatikz-ve-minicolor-clear {
 /* Function plotter dialog: f(x) plus a from/to domain. */
 .luatikz-ve-plot-input .luatikz-ve-text-input-field {
   min-width: 130px;
+}
+
+/* The bend prompt that follows a drawn arc: a label and one number. */
+.luatikz-ve-bend-input {
+  align-items: center;
+}
+
+.luatikz-ve-bend-label {
+  font-size: 0.8em;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .luatikz-ve-plot-range {

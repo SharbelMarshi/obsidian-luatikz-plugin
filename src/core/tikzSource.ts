@@ -1,5 +1,6 @@
 import { getUserSourceLineOffset } from '../latex/latexErrorMapping';
 import { SIMPLE_TIKZ_HELPERS } from '../latex/simpleShapes';
+import { detectHeavyPackages, type HeavyPackageUsage } from '../latex/heavyPackages';
 import {
 	parseDiagramAlign,
 	stripDiagramAlignDirective,
@@ -123,10 +124,26 @@ const TIKZ_STACK_LINES: readonly string[] = [
 	'\\usetikzlibrary{arrows.meta,positioning,calc,shapes,decorations.pathmorphing,shapes.gates.logic.US}',
 	'\\usepackage{amsmath}',
 	'\\usepackage{amssymb}',
-	'\\usepackage{circuitikz}',
-	'\\usepackage{pgfplots}',
-	'\\pgfplotsset{compat=1.18}',
 ];
+
+/**
+ * Loaded only when the source looks like it needs them: together they are
+ * about a third of a typical compile (1.21s down to 0.84s here), and most
+ * diagrams touch neither. See detectHeavyPackages for why a miss is safe.
+ */
+const HEAVY_PACKAGE_LINES: Record<keyof HeavyPackageUsage, readonly string[]> = {
+	circuitikz: ['\\usepackage{circuitikz}'],
+	pgfplots: ['\\usepackage{pgfplots}', '\\pgfplotsset{compat=1.18}'],
+};
+
+function heavyPackageLines(usage: HeavyPackageUsage): string[] {
+	// Order matters and matches what the stack always emitted: circuitikz
+	// before pgfplots, each with its own settings line directly after it.
+	return [
+		...(usage.circuitikz ? HEAVY_PACKAGE_LINES.circuitikz : []),
+		...(usage.pgfplots ? HEAVY_PACKAGE_LINES.pgfplots : []),
+	];
+}
 
 /** Which RTL scripts a source actually uses. Per script: a Hebrew-only diagram
  * must not pull in the Arabic gloss, which minimal TeX installs lack. */
@@ -146,6 +163,12 @@ export interface LatexWrapperOptions {
 	extraPreamble?: string;
 	/** Replaces the generated preamble entirely when non-empty. */
 	customPreamble?: string;
+	/**
+	 * Load circuitikz and pgfplots regardless of what the source looks like.
+	 * The renderer sets this when retrying a failed compile, so a detection
+	 * miss costs a second compile instead of breaking the diagram.
+	 */
+	forceHeavyPackages?: boolean;
 	mainFont?: string;
 	hebrewFont?: string;
 	arabicFont?: string;
@@ -170,6 +193,7 @@ interface PrefixInput {
 	packages: readonly string[];
 	libraries: readonly string[];
 	rtl: RtlUsage;
+	heavy: HeavyPackageUsage;
 }
 
 /** The managed font + language block, emitted only for the scripts in use. */
@@ -250,7 +274,7 @@ export function sanitizeCustomPreamble(raw: string): string[] {
 }
 
 function buildWrapperPrefixLines(input: PrefixInput): string[] {
-	const { options, packages, libraries, rtl } = input;
+	const { options, packages, libraries, rtl, heavy } = input;
 	const custom = options.customPreamble?.trim() ?? '';
 	const lines: string[] = [];
 
@@ -262,6 +286,7 @@ function buildWrapperPrefixLines(input: PrefixInput): string[] {
 		lines.push(...fontAndLanguageLines(options, rtl));
 		lines.push(...packages);
 		lines.push(...TIKZ_STACK_LINES);
+		lines.push(...heavyPackageLines(heavy));
 		lines.push(...libraries);
 		lines.push(...rtlMacroLines(rtl));
 		lines.push(...constantLines(SIMPLE_TIKZ_HELPERS));
@@ -291,6 +316,11 @@ export interface WrappedLatexDocument {
 	/** Body as embedded (hoisted commands blanked in place, line count preserved). */
 	body: string;
 	features: { hebrew: boolean; arabic: boolean; customPreamble: boolean };
+	/**
+	 * Heavy packages left out of the preamble. Empty when nothing was omitted,
+	 * which is the renderer's signal that retrying cannot help.
+	 */
+	omittedPackages: readonly string[];
 }
 
 /**
@@ -307,7 +337,18 @@ export function buildLatexDocument(
 ): WrappedLatexDocument {
 	const { packages, libraries, body } = extractUserPreamble(stripUserDocumentPreamble(source));
 	const rtl = detectRtlUsage(source);
-	const prefix = `${buildWrapperPrefixLines({ options, packages, libraries, rtl }).join('\n')}\n`;
+	// Deliberately the raw source, not the extracted body: hoisting pulls
+	// `\usepackage{circuitikz}` out of it, and normalizeUserLibraryCommand
+	// drops `\usetikzlibrary{circuitikz}` outright, so by this point both
+	// statements of intent are gone from every other input. The normalized
+	// libraries are passed too, for the opposite case — `\usetikzlibrary
+	// {groupplots}` names no package until it is rewritten into
+	// `\usepgfplotslibrary{groupplots}`.
+	const detected = detectHeavyPackages(source, ...libraries, options.extraPreamble);
+	const heavy: HeavyPackageUsage = options.forceHeavyPackages
+		? { circuitikz: true, pgfplots: true }
+		: detected;
+	const prefix = `${buildWrapperPrefixLines({ options, packages, libraries, rtl, heavy }).join('\n')}\n`;
 
 	return {
 		tex: prefix + body + LATEX_WRAPPER_SUFFIX,
@@ -320,6 +361,12 @@ export function buildLatexDocument(
 			arabic: rtl.arabic,
 			customPreamble: !!options.customPreamble?.trim(),
 		},
+		// A custom preamble replaces the managed stack wholesale, so nothing
+		// was omitted from it — the user owns what it loads, and retrying with
+		// our packages would not change the document.
+		omittedPackages: options.customPreamble?.trim()
+			? []
+			: (Object.keys(heavy) as Array<keyof HeavyPackageUsage>).filter(name => !heavy[name]),
 	};
 }
 
@@ -334,6 +381,10 @@ export function buildManagedPreamblePreview(options: LatexWrapperOptions = {}): 
 		packages: [],
 		libraries: [],
 		rtl: { hebrew: true, arabic: true },
+		// Both on: this is the template the user copies into a custom
+		// preamble, so it has to show the full stack rather than what some
+		// particular diagram happened to need.
+		heavy: { circuitikz: true, pgfplots: true },
 	});
 	const calibrationStart = lines.indexOf(constantLines(CALIBRATION_PREAMBLE)[0]);
 	return lines.slice(0, calibrationStart === -1 ? lines.length : calibrationStart).join('\n');

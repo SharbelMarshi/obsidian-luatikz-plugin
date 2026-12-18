@@ -31,7 +31,11 @@ export function hintForLatexError(summary: string, lineContent?: string): string
 
 	const unknownLibrary = summary.match(/tikz library '([^']+)'/);
 	if (unknownLibrary) {
-		return `"${unknownLibrary[1]}" is not a TikZ library. If it is a package (pgfplots, circuitikz, …) LuaTikz already loads it, so the line can be deleted; PGFPlots libraries such as groupplots load with \\usepgfplotslibrary{...} instead.`;
+		// "loads it for you" rather than "already loads it": circuitikz and
+		// pgfplots are only put in the preamble when the diagram looks like it
+		// needs them. Naming one here counts as needing it, so deleting the
+		// line really is safe.
+		return `"${unknownLibrary[1]}" is not a TikZ library. If it is a package (pgfplots, circuitikz, …) LuaTikz loads it for you when your diagram uses it, so the line can be deleted; PGFPlots libraries such as groupplots load with \\usepgfplotslibrary{...} instead.`;
 	}
 
 	return undefined;

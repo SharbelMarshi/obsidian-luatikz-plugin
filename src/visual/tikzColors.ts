@@ -9,6 +9,42 @@
  *   (parsed for backward compatibility; never written anymore).
  */
 
+import {
+	declarableColor,
+	declarableColorsIn,
+	defineColorLine,
+	normalizeHex,
+	paletteColorByHex,
+	parseDefineColors,
+} from './colorPalette';
+
+/**
+ * Colors declared by `\definecolor` in the fence currently being edited.
+ *
+ * Module-level rather than threaded through every call: `tikzColorToCss` is
+ * reached from deep inside the SVG builders (gradient stops, pattern tiles)
+ * that have no handle on the scene, and the alternative was widening five
+ * signatures to carry a lookup that only the canvas preview uses. One visual
+ * editor is open at a time, the editor refreshes this on every parse, and a
+ * stale entry can only mis-tint a preview — the compiled render is still the
+ * authority on color.
+ */
+let documentColors: ReadonlyMap<string, [number, number, number]> = new Map();
+
+/** Re-read the fence's own `\definecolor` declarations. */
+export function setDocumentColorSource(source: string): void {
+	documentColors = parseDefineColors(source);
+}
+
+export function clearDocumentColors(): void {
+	documentColors = new Map();
+}
+
+/** The colors the current fence declares, for the "in this diagram" row. */
+export function documentColorEntries(): Array<{ name: string; rgb: [number, number, number] }> {
+	return [...documentColors.entries()].map(([name, rgb]) => ({ name, rgb }));
+}
+
 /** Colors TikZ understands without any library, in panel display order. */
 export const TIKZ_COLOR_NAMES = [
 	'black', 'gray', 'darkgray', 'lightgray', 'white', 'red', 'orange',
@@ -59,6 +95,28 @@ const INLINE_RGB_RE = /^\{?\s*rgb\s*,\s*(\d+(?:\.\d+)?)\s*:\s*red\s*,\s*(\d+(?:\
 const clamp255 = (value: number): number => Math.max(0, Math.min(255, value));
 
 /**
+ * Is this bare word a color name rather than some other TikZ option?
+ *
+ * The option parser needs this to tell `luatikzBlue` from `thick`: a bare
+ * color token sets the stroke color, so a name it fails to recognise means
+ * the next color pick is appended instead of replacing — `[luatikzBlue,
+ * luatikzC123456, red]`, growing on every click, with the Style panel unable
+ * to say which color the object actually has.
+ *
+ * Three sources, in order of certainty: the names the fence declares, the
+ * base xcolor table, and the names this plugin declares itself (palette
+ * entries and `luatikzC<hex>`) — the last of these because a freshly written
+ * color is classified before its declaration has been parsed back.
+ */
+export function isKnownColorName(name: string): boolean {
+	const trimmed = name.trim();
+	return documentColors.has(trimmed)
+		|| XCOLOR_RGB[trimmed] !== undefined
+		|| declarableColor(trimmed) !== null;
+}
+
+
+/**
  * Resolve a TikZ color expression to sRGB, or null when the expression uses
  * syntax (or color names) this editor does not model.
  */
@@ -78,7 +136,11 @@ export function tikzColorToRgb(expression: string): [number, number, number] | n
 		];
 	}
 	const parts = trimmed.split('!').map(part => part.trim());
-	let rgb = XCOLOR_RGB[parts[0]];
+	// A `\definecolor` name in the fence wins over the built-in table, so a
+	// palette color (or one the user declared by hand) previews correctly.
+	const lookup = (name: string): [number, number, number] | undefined =>
+		documentColors.get(name) ?? XCOLOR_RGB[name];
+	let rgb = lookup(parts[0]);
 	if (!rgb) {
 		return null;
 	}
@@ -87,7 +149,7 @@ export function tikzColorToRgb(expression: string): [number, number, number] | n
 		if (!Number.isFinite(pct)) {
 			return null;
 		}
-		const other = XCOLOR_RGB[parts[index + 1] ?? 'white'];
+		const other = lookup(parts[index + 1] ?? 'white');
 		if (!other) {
 			return null;
 		}
@@ -129,123 +191,6 @@ export function hexToRgb(hex: string): [number, number, number] | null {
 	}
 	const value = Number.parseInt(match[1], 16);
 	return [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
-}
-
-/** Perceptually weighted sRGB distance (0 ≈ identical, ~765 max). */
-function colorDistance(a: [number, number, number], b: [number, number, number]): number {
-	const dr = a[0] - b[0];
-	const dg = a[1] - b[1];
-	const db = a[2] - b[2];
-	return Math.sqrt(0.299 * dr * dr * 3 + 0.587 * dg * dg * 3 + 0.114 * db * db * 3);
-}
-
-/** `p` for the point on segment base→top closest to target (0–100). */
-function projectMix(
-	target: [number, number, number],
-	top: [number, number, number],
-	base: [number, number, number],
-): number {
-	const dx = top[0] - base[0];
-	const dy = top[1] - base[1];
-	const dz = top[2] - base[2];
-	const lengthSq = dx * dx + dy * dy + dz * dz;
-	if (lengthSq === 0) {
-		return 100;
-	}
-	const t = ((target[0] - base[0]) * dx + (target[1] - base[1]) * dy + (target[2] - base[2]) * dz)
-		/ lengthSq;
-	return Math.round(Math.max(0, Math.min(1, t)) * 100);
-}
-
-interface ColorCandidate {
-	expression: string;
-	rgb: [number, number, number];
-	/** Lower reads better in source: name < a!p < a!p!b < chained. */
-	complexity: number;
-}
-
-/** Format `top!p!base`, collapsing the trivial forms. */
-function mixExpression(top: string, p: number, base: string): { text: string; complexity: number } {
-	if (p >= 100) {
-		return { text: top, complexity: 1 };
-	}
-	if (p <= 0) {
-		return { text: base, complexity: 1 };
-	}
-	if (base === 'white') {
-		// xcolor shorthand: `red!40` mixes toward white.
-		return { text: `${top}!${p}`, complexity: 2 };
-	}
-	return { text: `${top}!${p}!${base}`, complexity: 3 };
-}
-
-/**
- * Readable TikZ/xcolor expression closest to an arbitrary RGB value: a plain
- * name when one is close, otherwise a mix (`cyan!75`, `cyan!75!black`, or a
- * chained `a!p!b!q!black`/`!q!white` for interior colors). Never falls back
- * to inline `{rgb,…}` syntax — every renderer understands `!` mixes, and the
- * source stays human-readable.
- */
-export function rgbToTikzExpression(rgb: [number, number, number]): string {
-	const names = TIKZ_COLOR_NAMES as readonly string[];
-	const candidates: ColorCandidate[] = [];
-
-	for (const top of names) {
-		candidates.push({ expression: top, rgb: XCOLOR_RGB[top], complexity: 1 });
-		for (const base of names) {
-			if (base === top) {
-				continue;
-			}
-			const p = projectMix(rgb, XCOLOR_RGB[top], XCOLOR_RGB[base]);
-			const mixed = mix(XCOLOR_RGB[top], XCOLOR_RGB[base], p);
-			const formatted = mixExpression(top, p, base);
-			candidates.push({ expression: formatted.text, rgb: mixed, complexity: formatted.complexity });
-		}
-	}
-
-	candidates.sort((a, b) => colorDistance(a.rgb, rgb) - colorDistance(b.rgb, rgb));
-	const bestPairs = candidates.slice(0, 8);
-
-	// Interior colors (e.g. desaturated tones) need a lightness chain:
-	// (a!p!b)!q!black or !q!white.
-	for (const candidate of bestPairs.slice()) {
-		if (candidate.complexity >= 4) {
-			continue;
-		}
-		for (const anchor of ['black', 'white'] as const) {
-			const q = projectMix(rgb, candidate.rgb, XCOLOR_RGB[anchor]);
-			if (q >= 100 || q <= 0) {
-				continue;
-			}
-			const chained = anchor === 'white' && !candidate.expression.includes('!')
-				? `${candidate.expression}!${q}`
-				: `${candidate.expression}!${q}!${anchor}`;
-			bestPairs.push({
-				expression: chained,
-				rgb: mix(candidate.rgb, XCOLOR_RGB[anchor], q),
-				complexity: 4,
-			});
-		}
-	}
-
-	let best = bestPairs[0];
-	let bestDistance = colorDistance(best.rgb, rgb);
-	for (const candidate of bestPairs) {
-		const distance = colorDistance(candidate.rgb, rgb);
-		if (distance < bestDistance - 1e-9) {
-			best = candidate;
-			bestDistance = distance;
-		}
-	}
-	// Prefer the simplest expression that is not meaningfully worse.
-	for (const candidate of bestPairs) {
-		const distance = colorDistance(candidate.rgb, rgb);
-		if (candidate.complexity < best.complexity && distance <= bestDistance + 6) {
-			best = candidate;
-			bestDistance = Math.min(bestDistance, distance);
-		}
-	}
-	return best.expression;
 }
 
 /**
@@ -293,14 +238,60 @@ export function splitColorShade(expression: string): { base: string; shade: numb
 	return { base: trimmed, shade: 0 };
 }
 
+/** A base xcolor name whose value is exactly this hex, or null. */
+function baseColorNameForHex(normalizedHex: string): string | null {
+	for (const name of TIKZ_COLOR_NAMES) {
+		if (rgbToHex(XCOLOR_RGB[name]).slice(1).toUpperCase() === normalizedHex) {
+			return name;
+		}
+	}
+	return null;
+}
+
 /**
- * TikZ color expression for a picker hex value: the named color when one
- * matches exactly, otherwise the closest readable `!` mix expression.
+ * TikZ color expression for a picker hex value — **exact**, not approximate.
+ *
+ * Order of preference, most portable first:
+ *  1. a base xcolor name that is already exactly this color (`red`), which
+ *     needs no declaration at all;
+ *  2. a palette entry's name (`luatikzBlue`);
+ *  3. a name derived from the value itself (`luatikzC1F77B4`).
+ *
+ * Cases 2 and 3 need a `\definecolor`, which the editor inserts into the
+ * fence when it commits the change — see `declarableColorsIn`. This replaced
+ * a nearest-mix search that wrote things like `lime!35!violet!93!black` and
+ * still missed the target by a visible margin.
  */
 export function hexToTikzColor(hex: string): string | null {
-	const rgb = hexToRgb(hex);
-	if (!rgb) {
+	const normalized = normalizeHex(hex);
+	if (!normalized) {
 		return null;
 	}
-	return rgbToTikzExpression(rgb);
+	const base = baseColorNameForHex(normalized);
+	if (base) {
+		return base;
+	}
+	const palette = paletteColorByHex(normalized);
+	if (palette) {
+		return palette.tex;
+	}
+	return `luatikzC${normalized}`;
+}
+
+/**
+ * The `\definecolor` lines an expression needs that the given source does
+ * not already carry. Empty when every color in it is a base xcolor name.
+ */
+export function missingColorDeclarations(expression: string, source: string): string[] {
+	const lines: string[] = [];
+	for (const { tex, hex } of declarableColorsIn(expression)) {
+		if (new RegExp(`\\\\definecolor\\s*\\{\\s*${tex}\\s*\\}`).test(source)) {
+			continue;
+		}
+		const line = defineColorLine(tex, hex);
+		if (line) {
+			lines.push(line);
+		}
+	}
+	return lines;
 }

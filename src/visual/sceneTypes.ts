@@ -23,15 +23,62 @@ export interface SourceSpan {
 export type CoordinatePrefix = '' | '+' | '++';
 
 /** One `(x, y)` token, optionally prefixed with `+`/`++`. */
+/**
+ * A reference to another object's position: `(Q1)` is a node's origin,
+ * `(Q1.gate)` one of its named terminals.
+ *
+ * This is how a wire stays attached to a component. The editor writes it when
+ * an endpoint is dropped on a pin, and circuitikz resolves it at compile time,
+ * so moving the transistor moves the wire with it.
+ */
+export interface CoordinateRef {
+	/** The referenced node's name, as written. */
+	node: string;
+	/** Anchor name, or null for the node's own origin. */
+	anchor: string | null;
+}
+
+/**
+ * A point that may name a terminal instead of a position.
+ *
+ * Structurally a {@link TikzCoordinate}, so every geometry, hit-test and
+ * preview path treats it as the plain point it resolves to; only the writer
+ * looks at `ref`, and writes `(Q1.gate)` in place of the numbers. That is why
+ * the editor can carry an anchor from the pointer all the way to the source
+ * without threading a second type through the drawing code.
+ */
+export type AnchoredPoint = TikzCoordinate & { ref?: CoordinateRef };
+
+/**
+ * A coordinate written as `(angle:radius)` rather than `(x, y)`.
+ *
+ * The token still carries the cartesian equivalent in `x`/`y`, so geometry,
+ * snapping and hit testing never learn about polar form; only the writer
+ * does, and it writes the same form back — converting a dragged `(30:2)` into
+ * numbers would throw away the reason it was written that way.
+ */
+export interface PolarForm {
+	/** Length unit as written (`cm`, `pt`, or empty for the xy unit vector). */
+	unit: string;
+}
+
 export interface CoordinateToken {
 	/** Span of the parenthesised pair, excluding any prefix. */
 	span: SourceSpan;
 	/** Span covering the `+`/`++` prefix; zero-length when absolute. */
 	prefixSpan: SourceSpan;
 	prefix: CoordinatePrefix;
-	/** Raw values exactly as written (pre picture-scale). */
+	/**
+	 * Raw values exactly as written (pre picture-scale). For a `ref` token
+	 * these are the resolved offset, filled in once the referenced node is
+	 * known — there are no numbers in the source to read.
+	 */
 	x: number;
 	y: number;
+	/** Set when the coordinate names another object instead of a position. */
+	ref?: CoordinateRef;
+	/** Set when the source wrote this point as `(angle:radius)`. */
+	polar?: PolarForm;
 	/** Absolute position after resolving `+`/`++` chains (pre picture-scale). */
 	resolved: TikzCoordinate;
 }
@@ -60,7 +107,7 @@ export type PathElement =
 	 * preserved verbatim and the canvas approximates a straight segment (the
 	 * compiled underlay shows the real component/bend). `options` is the inner
 	 * text of `optionsSpan`, kept for component recognition. */
-	| { kind: 'toOp'; optionsSpan: SourceSpan | null; options: string }
+	| { kind: 'toOp'; span: SourceSpan; optionsSpan: SourceSpan | null; options: string }
 	| { kind: 'curveTo'; c1: CoordinateToken; c2: CoordinateToken | null }
 	| { kind: 'rectangleTo' }
 	| { kind: 'gridTo'; optionsSpan: SourceSpan | null }
@@ -91,6 +138,16 @@ export interface SceneObjectBase {
 	pictureIndex: number;
 	/** Span of the whole statement, including the trailing `;`. */
 	span: SourceSpan;
+	/**
+	 * Composed transform of the `scope` environments around this statement,
+	 * in the picture's coordinate system; absent when there are none.
+	 *
+	 * Kept beside the object rather than folded into the picture, because a
+	 * scope changes where a statement *draws* without changing the numbers it
+	 * is written with. An edit still patches coordinates in the scope's own
+	 * frame, which is what the source says.
+	 */
+	scopeTransform?: PictureTransform;
 }
 
 export interface ScenePathObject extends SceneObjectBase {
@@ -201,7 +258,11 @@ export type EditorToolId =
 	| 'select'
 	| 'pan'
 	| 'line'
+	| 'dot'
+	| 'arc-line'
 	| 'arrow'
+	| 'double-arrow'
+	| 'arc-arrow'
 	| 'path'
 	| 'bezier'
 	| 'freehand'
@@ -218,7 +279,7 @@ export type EditorToolId =
 	| 'text'
 	| 'math'
 	| 'plot'
-	| 'paint'
+	| 'axes'
 	| 'circuit';
 
 export type DashStyle = 'solid' | 'dashed' | 'dotted';
@@ -261,7 +322,12 @@ export interface ObjectStyle {
 	arrowTip?: ArrowTipKind;
 	shading?: ShadingStyle;
 	pattern?: PatternStyle;
+	/** `opacity=`: both halves at once, TikZ's own shorthand. */
 	opacity?: number;
+	/** `draw opacity=`: the outline alone. */
+	strokeOpacity?: number;
+	/** `fill opacity=`: the interior alone. */
+	fillOpacity?: number;
 	roundedCorners?: boolean;
 	anchor?: string;
 	fontSize?: '' | 'small' | 'normal' | 'large';

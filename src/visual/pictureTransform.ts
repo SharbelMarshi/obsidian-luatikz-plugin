@@ -34,6 +34,13 @@ export function composeTransforms(
 	};
 }
 
+/** True when the transform maps every point to itself. */
+export function isIdentityTransform(t: PictureTransform): boolean {
+	return Math.abs(t.a - 1) < 1e-12 && Math.abs(t.d - 1) < 1e-12
+		&& Math.abs(t.b) < 1e-12 && Math.abs(t.c) < 1e-12
+		&& Math.abs(t.tx) < 1e-12 && Math.abs(t.ty) < 1e-12;
+}
+
 export function applyToPoint(t: PictureTransform, p: TikzCoordinate): TikzCoordinate {
 	return {
 		x: t.a * p.x + t.c * p.y + t.tx,

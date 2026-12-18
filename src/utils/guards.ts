@@ -24,15 +24,6 @@ export function containsRtlText(text: string): boolean {
 	return containsRtl(text);
 }
 
-export function firstMapKey<K extends string, V>(map: Map<K, V>): K | undefined {
-	const next = map.keys().next();
-	if (next.done) {
-		return undefined;
-	}
-
-	const key: unknown = next.value;
-	return typeof key === 'string' ? (key as K) : undefined;
-}
 
 // The binary is spawned directly (shell: false), so path separators, spaces,
 // and Windows-style "C:\Program Files (x86)\..." characters are safe; only

@@ -10,6 +10,16 @@ import {
 	uniformScale,
 } from './pictureTransform';
 import { compileFunction } from './functionPlot';
+import { commandFills } from './tikzOptions';
+import { CIRCUIT_COMPONENTS_BY_ID } from './circuitCatalog';
+import type { PinCandidate } from './snapping';
+import {
+	BIPOLE_GLYPHS,
+	CIRCUIT_SYMBOL_ATLAS,
+	NODE_GLYPHS,
+	NODE_PINS,
+	PLAIN_BIPOLES,
+} from './circuitSymbolAtlas.generated';
 import type {
 	CoordinateToken,
 	PictureTransform,
@@ -115,51 +125,135 @@ function transformPrimitive(t: PictureTransform, primitive: ScenePrimitive): Sce
 }
 
 /**
- * circuitikz bipole names the wireframe recognizes on `to[...]` segments.
- * Names with a dedicated schematic glyph map to it; the rest fall back to a
- * generic circle (round family) or box. Anything else (`bend left`, plain
- * `to`) stays a bare segment.
+ * Which circuitikz `to[...]` spellings the canvas can draw, and the atlas
+ * glyph each one uses. Generated: read out of circuitikz's own key table, so
+ * `R`, `resistor` and `american resistor` all reach the same body, and a
+ * synonym added upstream arrives with the next regenerate rather than being
+ * noticed by someone opening a note where a component drew as a bare line.
  */
-const BIPOLE_GLYPHS: Record<string, string> = {
-	R: 'resistor', vR: 'resistor', pR: 'resistor', 'american resistor': 'resistor',
-	C: 'capacitor', capacitor: 'capacitor', eC: 'capacitor', cC: 'capacitor',
-	L: 'inductor', 'cute inductor': 'inductor', 'american inductor': 'inductor',
-	V: 'vsource', sV: 'vsource', 'american voltage source': 'vsource',
-	I: 'isource', sI: 'isource', 'american current source': 'isource',
-	// Dependent (controlled) sources: a rhombus in every textbook, and in
-	// circuitikz too — the `…AM` bodies are diamonds, not circles.
-	cV: 'cvsource', cvsourceAM: 'cvsource',
-	'american controlled voltage source': 'cvsource',
-	'controlled voltage source': 'cvsource',
-	'european controlled voltage source': 'cvsourceEU',
-	cI: 'cisource', cisourceAM: 'cisource',
-	'american controlled current source': 'cisource',
-	'controlled current source': 'cisource',
-	'european controlled current source': 'cisourceEU',
-	ecsource: 'ecsource', 'empty controlled source': 'ecsource',
-	battery: 'battery2', battery1: 'battery', battery2: 'battery2',
-	'european resistor': 'box',
-	'D*': 'diode', Do: 'diode', 'D-': 'diode', 'full diode': 'diode', 'empty diode': 'diode',
-	'leD*': 'led', leDo: 'led', 'full led': 'led', 'empty led': 'led',
-	switch: 'switch', nos: 'switch', ncs: 'switch', cspst: 'switch', ospst: 'switch',
-	lamp: 'lamp',
-	ammeter: 'meterA', voltmeter: 'meterV',
-	generic: 'box', fuse: 'box', oscilloscope: 'circle',
-};
+export { BIPOLE_GLYPHS };
 
 /** Canonical bipole token of a `to[...]` option list, or null. */
-export function circuitBipoleName(options: string): string | null {
-	const first = options.split(',')[0]?.trim() ?? '';
-	const base = first.split('=')[0].trim();
-	return base in BIPOLE_GLYPHS ? base : null;
+/**
+ * The bend angle a `to[...]` option group asks for, in degrees, positive to
+ * the left of the direction of travel. Null when the segment is straight.
+ *
+ * `bend left`/`bend right` with no value are 30° — pgf's own default.
+ */
+export function toBendAngle(options: string): number | null {
+	const match = /\bbend\s+(left|right)\s*(?:=\s*(-?\d+(?:\.\d+)?))?/.exec(options);
+	if (!match) {
+		return null;
+	}
+	const magnitude = match[2] === undefined ? 30 : Number.parseFloat(match[2]);
+	if (!Number.isFinite(magnitude) || magnitude === 0) {
+		return null;
+	}
+	return match[1] === 'left' ? magnitude : -magnitude;
 }
 
 /**
- * Wireframe primitives for a `to` segment: lead-in, the component's schematic
- * glyph (resistor zigzag, capacitor plates, ±-circle source, …), lead-out —
- * built from existing primitive kinds so hit testing, bounds, and the flood
- * filler need no special cases. Shared by the scene geometry and the circuit
- * tool's placement preview, so the preview shows exactly what lands.
+ * A bent `to` segment as one cubic Bézier.
+ *
+ * pgf turns `bend left=A` into a curve that leaves the start A° off the
+ * chord and arrives A° off it at the other end — a circular arc whose
+ * tangents make angle A with the chord. The exact cubic for such an arc puts
+ * its control points at `(4/3)·R·tan(A/2)` along those tangents, which with
+ * `R = L / (2 sin A)` is the distance below; at A → 0 it degenerates to the
+ * familiar L/3 and the curve becomes the straight segment.
+ */
+export function bendPrimitive(
+	pen: TikzCoordinate,
+	point: TikzCoordinate,
+	angleDeg: number,
+): ScenePrimitive {
+	const dx = point.x - pen.x;
+	const dy = point.y - pen.y;
+	const length = Math.hypot(dx, dy);
+	const radians = (angleDeg * Math.PI) / 180;
+	const sin = Math.sin(radians);
+	const control = Math.abs(sin) < 1e-6
+		? length / 3
+		: (2 * length * Math.tan(radians / 2)) / (3 * sin);
+	const chord = Math.atan2(dy, dx);
+	const out = chord + radians;
+	const into = chord + Math.PI - radians;
+	return {
+		kind: 'bezier',
+		a: pen,
+		c1: { x: pen.x + control * Math.cos(out), y: pen.y + control * Math.sin(out) },
+		c2: { x: point.x + control * Math.cos(into), y: point.y + control * Math.sin(into) },
+		b: point,
+	};
+}
+
+/**
+ * The `bend` angle of the circular arc through `a`, `through` and `b`.
+ *
+ * This is how the arc tools read a third click: the user puts the curve
+ * where they want it instead of typing a number, which is the only way to
+ * choose which side it bulges to without a sign convention nobody remembers.
+ *
+ * By the tangent-chord theorem the angle between the chord `a`→`b` and the
+ * tangent at `a` equals the inscribed angle subtending that chord from the
+ * *other* arc — so from `through`, which is on ours, it is the supplement:
+ * `bend = 180° − ∠(a, through, b)`. A `through` on the chord gives 0 (a
+ * straight segment), one at a distance L/2 above the midpoint gives 90° (a
+ * semicircle). The sign follows the side of the chord `through` falls on,
+ * positive to its left, which is what `bend left` means.
+ *
+ * Returns 0 for a degenerate triangle — a zero-length chord, or a `through`
+ * that sits on one of the endpoints.
+ */
+export function bendThroughPoint(
+	a: TikzCoordinate,
+	b: TikzCoordinate,
+	through: TikzCoordinate,
+): number {
+	const ax = a.x - through.x;
+	const ay = a.y - through.y;
+	const bx = b.x - through.x;
+	const by = b.y - through.y;
+	const lengths = Math.hypot(ax, ay) * Math.hypot(bx, by);
+	if (lengths < 1e-9 || Math.hypot(b.x - a.x, b.y - a.y) < 1e-9) {
+		return 0;
+	}
+	const inscribed = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / lengths)));
+	const magnitude = 180 - (inscribed * 180) / Math.PI;
+	const side = (b.x - a.x) * (through.y - a.y) - (b.y - a.y) * (through.x - a.x);
+	return side < 0 ? -magnitude : magnitude;
+}
+
+
+export function circuitBipoleName(options: string): string | null {
+	const first = options.split(',')[0]?.trim() ?? '';
+	const base = first.split('=')[0].trim();
+	return base in BIPOLE_GLYPHS || PLAIN_BIPOLES.has(base) ? base : null;
+}
+
+/**
+ * The characters a lettered symbol carries, left to right.
+ *
+ * The atlas records where circuitikz puts each letter but not which letter it
+ * is: a PDF places text by glyph reference, and nothing in the reference says
+ * what character it was. The symbol does, so it lives here.
+ */
+
+/**
+ * Wireframe primitives for a `to` segment: lead-in, the component's body,
+ * lead-out — built from existing primitive kinds so hit testing, bounds, and
+ * the flood filler need no special cases. Shared by the scene geometry and the
+ * circuit tool's placement preview, so the preview shows exactly what lands.
+ *
+ * The body comes from CIRCUIT_SYMBOL_ATLAS, which is generated by compiling
+ * each component with the real circuitikz (see
+ * scripts/generate-circuit-symbol-atlas.mjs). This used to be ~190 lines of
+ * hand-tuned path math per component — a resistor was "seven shallow teeth"
+ * with an eyeballed amplitude — which only ever approximated what circuitikz
+ * draws. That mattered most where it showed least: `updateUnderlay` replaces
+ * the wireframe with the compiled PDF only once there is a LuaLaTeX
+ * calibration bbox, and TikZJax emits none, so on mobile the approximation is
+ * all the user ever sees.
  */
 export function toSegmentPrimitives(
 	pen: TikzCoordinate,
@@ -169,235 +263,143 @@ export function toSegmentPrimitives(
 	const dx = point.x - pen.x;
 	const dy = point.y - pen.y;
 	const length = Math.hypot(dx, dy);
-	const glyph = bipole ? BIPOLE_GLYPHS[bipole] : undefined;
-	if (!glyph || length < 0.35) {
+	// `short` is a wire and `open` a gap in one: both are real bipoles, and
+	// drawing the fallback box for them would invent a component.
+	const glyph = bipole && !PLAIN_BIPOLES.has(bipole) ? BIPOLE_GLYPHS[bipole] : undefined;
+	// An unknown glyph falls back to the generic box rather than a bare line:
+	// a named component the canvas cannot draw should still read as one.
+	const symbol = glyph
+		? CIRCUIT_SYMBOL_ATLAS[glyph] ?? CIRCUIT_SYMBOL_ATLAS.box
+		: undefined;
+	if (!glyph || !symbol || length < 0.35) {
 		return [{ kind: 'segment', a: pen, b: point }];
 	}
 	const ux = dx / length;
 	const uy = dy / length;
 	const mid = { x: (pen.x + point.x) / 2, y: (pen.y + point.y) / 2 };
-	const half = Math.min(0.35, length * 0.28);
-	const rotation = (Math.atan2(uy, ux) * 180) / Math.PI;
-	// Glyph-local frame: `t` in [-1, 1] runs terminal-to-terminal along the
-	// component zone (scaled by `half`), `s` is the cm offset across it.
-	const at = (t: number, s: number): TikzCoordinate => ({
-		x: mid.x + ux * t * half - uy * s,
-		y: mid.y + uy * t * half + ux * s,
+	// circuitikz draws a component at a fixed size whatever the span, and lets
+	// the leads take up the slack — so the natural size is the default here
+	// too. Only a span too short to hold the body with a lead either side
+	// shrinks it, which is what keeps a 0.4cm hop from rendering as a symbol
+	// wider than its own segment.
+	const scale = Math.min(1, (length * 0.7) / (2 * symbol.halfCm));
+	// Symbol frame to canvas: x runs along the segment from its centre, y
+	// across it, both in cm, matching the atlas.
+	const at = (x: number, y: number): TikzCoordinate => ({
+		x: mid.x + (ux * x - uy * y) * scale,
+		y: mid.y + (uy * x + ux * y) * scale,
 	});
-	const seg = (t1: number, s1: number, t2: number, s2: number): ScenePrimitive =>
-		({ kind: 'segment', a: at(t1, s1), b: at(t2, s2) });
-	const polyline = (points: Array<[number, number]>): ScenePrimitive[] => {
-		const out: ScenePrimitive[] = [];
-		for (let index = 1; index < points.length; index++) {
-			out.push(seg(...points[index - 1], ...points[index]));
-		}
-		return out;
-	};
 
 	const primitives: ScenePrimitive[] = [
-		{ kind: 'segment', a: pen, b: at(-1, 0) },
-		{ kind: 'segment', a: at(1, 0), b: point },
+		{ kind: 'segment', a: pen, b: at(-symbol.halfCm, 0) },
+		{ kind: 'segment', a: at(symbol.halfCm, 0), b: point },
 	];
-
-	// A rhombus in the glyph frame, used by every dependent-source body.
-	const diamond = (halfAcross: number): ScenePrimitive[] => polyline([
-		[-1, 0], [0, halfAcross], [1, 0], [0, -halfAcross], [-1, 0],
-	]);
-
-	switch (glyph) {
-		case 'resistor': {
-			// Seven shallow teeth packed into the middle of the component
-			// zone: the american zigzag as drawn in textbooks. Each revision
-			// of this glyph has gone the same way — fewer, taller teeth read
-			// as a spike train rather than a resistor — so the amplitude is
-			// now a seventh of the tooth pitch and the leads carry the rest.
-			const teeth = 7;
-			// Proportional, not absolute: `half` already scales with the
-			// component, and a fixed amplitude made short components spiky.
-			const amplitude = half * 0.18;
-			const zigzagHalfSpan = 0.8;
-			const step = (2 * zigzagHalfSpan) / (teeth + 1);
-			const points: Array<[number, number]> = [[-1, 0], [-zigzagHalfSpan, 0]];
-			for (let index = 1; index <= teeth; index++) {
-				points.push([
-					-zigzagHalfSpan + index * step,
-					index % 2 === 1 ? amplitude : -amplitude,
-				]);
-			}
-			points.push([zigzagHalfSpan, 0], [1, 0]);
-			primitives.push(...polyline(points));
-			break;
-		}
-		case 'capacitor':
-			primitives.push(
-				seg(-1, 0, -0.18, 0), seg(0.18, 0, 1, 0),
-				seg(-0.18, -0.26, -0.18, 0.26), seg(0.18, -0.26, 0.18, 0.26),
-			);
-			break;
-		case 'inductor': {
-			primitives.push(seg(-1, 0, -0.9, 0), seg(0.9, 0, 1, 0));
-			const r = half * 0.32;
-			for (const t of [-0.6, 0, 0.6]) {
-				primitives.push({
-					kind: 'arc',
-					center: at(t, 0),
-					radius: r,
-					startDeg: 180 + rotation,
-					endDeg: rotation,
-				});
-			}
-			break;
-		}
-		case 'vsource':
-			primitives.push(
-				{ kind: 'circle', center: mid, rx: half, ry: half },
-				{ kind: 'nodeMark', at: at(-0.42, 0), text: '+' },
-				{ kind: 'nodeMark', at: at(0.42, 0), text: '−' },
-			);
-			break;
-		case 'isource':
-			primitives.push(
-				{ kind: 'circle', center: mid, rx: half, ry: half },
-				seg(-0.45, 0, 0.35, 0),
-				seg(0.35, 0, 0.05, 0.14), seg(0.35, 0, 0.05, -0.14),
-			);
-			break;
-		case 'cvsource':
-			primitives.push(
-				...diamond(half),
-				{ kind: 'nodeMark', at: at(-0.42, 0), text: '+' },
-				{ kind: 'nodeMark', at: at(0.42, 0), text: '\u2212' },
-			);
-			break;
-		case 'cvsourceEU':
-			primitives.push(...diamond(half), seg(-1, 0, 1, 0));
-			break;
-		case 'cisource':
-			primitives.push(
-				...diamond(half),
-				seg(-0.45, 0, 0.35, 0),
-				seg(0.35, 0, 0.05, 0.14), seg(0.35, 0, 0.05, -0.14),
-			);
-			break;
-		case 'cisourceEU':
-			// circuitikz draws the full vertical diagonal, vertex to vertex.
-			primitives.push(...diamond(half), seg(0, -half, 0, half));
-			break;
-		case 'ecsource':
-			primitives.push(...diamond(half));
-			break;
-		case 'battery':
-			primitives.push(
-				seg(-1, 0, -0.15, 0), seg(0.15, 0, 1, 0),
-				seg(-0.15, -0.3, -0.15, 0.3), seg(0.15, -0.14, 0.15, 0.14),
-			);
-			break;
-		case 'battery2':
-			// Two cells: long/short, long/short.
-			primitives.push(
-				seg(-1, 0, -0.5, 0), seg(0.5, 0, 1, 0),
-				seg(-0.5, -0.3, -0.5, 0.3), seg(-0.15, -0.14, -0.15, 0.14),
-				seg(0.15, -0.3, 0.15, 0.3), seg(0.5, -0.14, 0.5, 0.14),
-			);
-			break;
-		case 'led':
-		case 'diode':
-			primitives.push(
-				seg(-1, 0, -0.55, 0), seg(0.55, 0, 1, 0),
-				seg(-0.55, 0.24, -0.55, -0.24),
-				seg(-0.55, 0.24, 0.55, 0), seg(-0.55, -0.24, 0.55, 0),
-				seg(0.55, -0.24, 0.55, 0.24),
-			);
-			if (glyph === 'led') {
-				primitives.push(seg(-0.1, 0.3, 0.2, 0.55), seg(0.35, 0.3, 0.65, 0.55));
-			}
-			break;
-		case 'switch':
-			primitives.push(
-				{ kind: 'circle', center: at(-1, 0), rx: 0.045, ry: 0.045 },
-				{ kind: 'circle', center: at(1, 0), rx: 0.045, ry: 0.045 },
-				seg(-1, 0, 0.75, 0.32),
-			);
-			break;
-		case 'lamp':
-			primitives.push(
-				{ kind: 'circle', center: mid, rx: half, ry: half },
-				seg(-0.7, -half * 0.7, 0.7, half * 0.7),
-				seg(-0.7, half * 0.7, 0.7, -half * 0.7),
-			);
-			break;
-		case 'meterA':
-		case 'meterV':
-			primitives.push(
-				{ kind: 'circle', center: mid, rx: half, ry: half },
-				{ kind: 'nodeMark', at: mid, text: glyph === 'meterA' ? 'A' : 'V' },
-			);
-			break;
-		case 'circle':
-			primitives.push({ kind: 'circle', center: mid, rx: half, ry: half });
-			break;
-		default: {
-			const hw = Math.min(0.18, half * 0.6);
-			primitives.push(
-				seg(-1, hw, 1, hw), seg(1, hw, 1, -hw),
-				seg(1, -hw, -1, -hw), seg(-1, -hw, -1, hw),
-			);
-			break;
+	for (const line of symbol.polylines) {
+		for (let index = 1; index < line.length; index++) {
+			primitives.push({
+				kind: 'segment',
+				a: at(line[index - 1][0], line[index - 1][1]),
+				b: at(line[index][0], line[index][1]),
+			});
 		}
 	}
+	for (const [cx, cy, radius] of symbol.circles ?? []) {
+		// A true circle, not the flattened polygon the atlas generator found,
+		// so it stays smooth however far the user zooms in.
+		primitives.push({
+			kind: 'circle',
+			center: at(cx, cy),
+			rx: radius * scale,
+			ry: radius * scale,
+		});
+	}
+	const letters = CIRCUIT_COMPONENTS_BY_ID[glyph]?.letters ?? [];
+	(symbol.texts ?? []).forEach(([tx, ty], index) => {
+		const text = letters[index];
+		if (text !== undefined) {
+			primitives.push({ kind: 'nodeMark', at: at(tx, ty), text });
+		}
+	});
 	return primitives;
 }
 
-/** Wireframe primitives for the circuitikz ground symbol hanging from `at`. */
-export function groundGlyphPrimitives(at: TikzCoordinate): ScenePrimitive[] {
-	const bar = (halfWidth: number, drop: number): ScenePrimitive => ({
-		kind: 'segment',
-		a: { x: at.x - halfWidth, y: at.y - drop },
-		b: { x: at.x + halfWidth, y: at.y - drop },
-	});
-	return [
-		{ kind: 'segment', a: at, b: { x: at.x, y: at.y - 0.25 } },
-		bar(0.28, 0.25),
-		bar(0.18, 0.35),
-		bar(0.08, 0.45),
-	];
-}
-
-/** Wireframe glyph for a circuitikz point node shape (`ground`, `circ`). */
+/**
+ * Wireframe glyph for a circuitikz node shape placed at a point — a ground, a
+ * supply rail, a junction dot, a transistor.
+ *
+ * The geometry is the compiled symbol's, in its own frame, where the origin is
+ * the point a wire attaches to: a ground hangs below it and `vcc` rises above
+ * it, which is why the atlas keeps the origin rather than centring the body.
+ */
 export function circuitNodeGlyphPrimitives(shape: string, at: TikzCoordinate): ScenePrimitive[] {
-	if (shape === 'circ') {
-		// Junction dot: two tight rings read as filled at wireframe widths.
-		return [
-			{ kind: 'circle', center: at, rx: 0.07, ry: 0.07 },
-			{ kind: 'circle', center: at, rx: 0.035, ry: 0.035 },
-		];
+	const symbol = CIRCUIT_SYMBOL_ATLAS[NODE_GLYPHS[shape] ?? ''];
+	if (!symbol) {
+		// An uncatalogued shape still marks its point, so the object is
+		// visible and selectable rather than silently absent.
+		return [{ kind: 'circle', center: at, rx: 0.06, ry: 0.06 }];
 	}
-	return groundGlyphPrimitives(at);
+	const primitives: ScenePrimitive[] = [];
+	for (const line of symbol.polylines) {
+		for (let index = 1; index < line.length; index++) {
+			primitives.push({
+				kind: 'segment',
+				a: { x: at.x + line[index - 1][0], y: at.y + line[index - 1][1] },
+				b: { x: at.x + line[index][0], y: at.y + line[index][1] },
+			});
+		}
+	}
+	for (const [cx, cy, radius] of symbol.circles ?? []) {
+		primitives.push({
+			kind: 'circle',
+			center: { x: at.x + cx, y: at.y + cy },
+			rx: radius,
+			ry: radius,
+		});
+	}
+	return primitives;
 }
 
 function isFilledObject(object: SceneObject): boolean {
 	if (object.type === 'locked') {
 		return false;
 	}
-	if (object.type === 'path' && (object.command === 'fill' || object.command === 'filldraw')) {
+	if (object.type === 'path' && commandFills(object.command)) {
 		return true;
 	}
 	const options = object.type === 'path' || object.type === 'node' ? object.options : '';
 	return /(?:^|[,\s])fill\s*(?:=|,|$)/.test(options);
 }
 
+/**
+ * How an object's own coordinates reach the canvas: the picture's transform,
+ * then any `scope` frames it sits inside.
+ *
+ * Everything that maps between source and display goes through here, so a
+ * scoped statement is drawn, hit-tested, dragged and patched in the frame it
+ * was written in rather than the picture's.
+ */
+export function objectTransform(
+	object: SceneObject,
+	picture: ScenePicture,
+): PictureTransform {
+	return object.scopeTransform
+		? composeTransforms(picture.transform, object.scopeTransform)
+		: picture.transform;
+}
+
 function resolvePathGeometry(
 	object: ScenePathObject,
 	picture: ScenePicture,
 ): { primitives: ScenePrimitive[]; handles: ObjectHandle[] } {
+	const base = objectTransform(object, picture);
 	// A statement-level `shift={(x,y)}` option translates the whole path
 	// inside the picture's coordinate system.
 	const transform = object.optionShift
-		? composeTransforms(picture.transform, {
+		? composeTransforms(base, {
 			a: 1, b: 0, c: 0, d: 1,
 			tx: object.optionShift.x, ty: object.optionShift.y,
 		})
-		: picture.transform;
+		: base;
 	// Built in source coordinates; mapped through the picture transform at
 	// the end so rotation/slant handling lives in one place.
 	const primitives: ScenePrimitive[] = [];
@@ -407,7 +409,7 @@ function resolvePathGeometry(
 	let subpathStart: TikzCoordinate | null = null;
 	let pendingOp:
 		| { kind: 'lineTo' | 'hvTo' | 'vhTo' | 'rectangleTo' | 'gridTo' }
-		| { kind: 'toOp'; component: string | null }
+		| { kind: 'toOp'; component: string | null; bendDeg: number | null }
 		| { kind: 'curveTo'; c1: CoordinateToken; c2: CoordinateToken | null }
 		| null = null;
 
@@ -456,7 +458,16 @@ function resolvePathGeometry(
 							primitives.push({ kind: 'grid', a: pen, b: point });
 							break;
 						case 'toOp':
-							primitives.push(...toSegmentPrimitives(pen, point, pendingOp.component));
+							// A bend and a component are mutually exclusive in
+							// practice; the bend wins, since a curved lead-in
+							// to a symbol is not something circuitikz draws.
+							if (pendingOp.bendDeg !== null) {
+								primitives.push(bendPrimitive(pen, point, pendingOp.bendDeg));
+							} else {
+								primitives.push(
+									...toSegmentPrimitives(pen, point, pendingOp.component),
+								);
+							}
 							break;
 						case 'curveTo': {
 							const c1 = pendingOp.c1.resolved;
@@ -487,7 +498,11 @@ function resolvePathGeometry(
 				pendingOp = { kind: 'gridTo' };
 				break;
 			case 'toOp':
-				pendingOp = { kind: 'toOp', component: circuitBipoleName(element.options) };
+				pendingOp = {
+					kind: 'toOp',
+					component: circuitBipoleName(element.options),
+					bendDeg: toBendAngle(element.options),
+				};
 				break;
 			case 'curveTo': {
 				pendingOp = { kind: 'curveTo', c1: element.c1, c2: element.c2 };
@@ -577,13 +592,42 @@ function resolvePathGeometry(
 	};
 }
 
+/**
+ * The circuitikz shape a node's options name, if any.
+ *
+ * `\node[ground] at (0,0) {};` has no text, so without this the wireframe drew
+ * an empty mark for it — the symbol the editor had just placed was invisible
+ * until the diagram was compiled, which on mobile is never (the underlay needs
+ * the LuaLaTeX calibration bbox, and TikZJax does not emit one).
+ */
+export function circuitNodeShape(options: string): string | null {
+	for (const option of options.split(',')) {
+		const token = option.trim();
+		if (token in NODE_GLYPHS) {
+			return token;
+		}
+	}
+	return null;
+}
+
 function resolveNodeGeometry(
 	object: SceneNodeObject,
 	picture: ScenePicture,
 ): { primitives: ScenePrimitive[]; handles: ObjectHandle[] } {
-	const at = applyToPoint(picture.transform, object.at.resolved);
+	const at = applyToPoint(objectTransform(object, picture), object.at.resolved);
+	const shape = circuitNodeShape(object.options);
+	const primitives: ScenePrimitive[] = shape
+		// The glyph is in the symbol's own frame, in cm, so it is placed at the
+		// transformed point rather than transformed itself: the picture's scale
+		// does not change the size circuitikz draws a ground at.
+		? circuitNodeGlyphPrimitives(shape, at)
+		: [];
+	// A component may still be labelled, and the label is the node's text.
+	if (!shape || object.text) {
+		primitives.push({ kind: 'nodeMark', at, text: object.text });
+	}
 	return {
-		primitives: [{ kind: 'nodeMark', at, text: object.text }],
+		primitives,
 		handles: [{
 			id: `${object.id}:-1:at`,
 			kind: 'vertex',
@@ -1039,6 +1083,47 @@ export function hitTestHandles(
 }
 
 /** Snap candidates (endpoints and centers) from every editable object. */
+/**
+ * Every component terminal in the scene, in picture space, with the reference
+ * that names it.
+ *
+ * Only named nodes count: `(Q1.gate)` needs a `Q1`, and a node the user never
+ * named cannot be referred to. A single-terminal shape — a ground, a supply
+ * rail, a junction dot — contributes its own origin, referenced as plain
+ * `(Q1)`, since that is the one point a wire can attach to.
+ */
+export function pinCandidates(
+	scene: TikzScene,
+	excludeObjectId?: string,
+): PinCandidate[] {
+	const pins: PinCandidate[] = [];
+	for (const object of scene.objects) {
+		if (object.type !== 'node' || !object.name || object.id === excludeObjectId) {
+			continue;
+		}
+		const shape = circuitNodeShape(object.options);
+		if (!shape) {
+			continue;
+		}
+		const at = applyToPoint(
+			objectTransform(object, scene.pictures[object.pictureIndex]),
+			object.at.resolved,
+		);
+		const terminals = NODE_PINS[NODE_GLYPHS[shape] ?? ''];
+		if (!terminals?.length) {
+			pins.push({ at, ref: { node: object.name, anchor: null } });
+			continue;
+		}
+		for (const [name, dx, dy] of terminals) {
+			pins.push({
+				at: { x: at.x + dx, y: at.y + dy },
+				ref: { node: object.name, anchor: name },
+			});
+		}
+	}
+	return pins;
+}
+
 export function snapCandidates(
 	geometries: readonly ObjectGeometry[],
 	excludeObjectId?: string,

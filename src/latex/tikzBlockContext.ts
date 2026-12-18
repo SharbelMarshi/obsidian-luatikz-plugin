@@ -76,44 +76,7 @@ export function missingLibrariesForSource(source: string): Map<string, string[]>
 	return missing;
 }
 
-export function commandsUsedInSource(source: string): string[] {
-	const found: string[] = [];
-	for (const command of Object.keys(COMMAND_LIBRARY_MAP)) {
-		if (source.includes(command)) {
-			found.push(command);
-		}
-	}
-	return found;
-}
 
-export function findMatchingEnvLine(
-	source: string,
-	cursorLineInBlock: number,
-	isBegin: boolean,
-): number | null {
-	const lines = source.split('\n');
-	const stack: { env: string; line: number }[] = [];
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		for (const match of line.matchAll(BEGIN_ENV_RE)) {
-			stack.push({ env: match[1], line: i });
-		}
-		for (const match of line.matchAll(END_ENV_RE)) {
-			const env = match[1];
-			const idx = stack.map(entry => entry.env).lastIndexOf(env);
-			if (idx !== -1) {
-				const begin = stack[idx];
-				if (i === cursorLineInBlock || begin.line === cursorLineInBlock) {
-					return isBegin ? begin.line : i;
-				}
-				stack.splice(idx, 1);
-			}
-		}
-	}
-
-	return null;
-}
 
 export function allLibrariesNeeded(source: string): string[] {
 	const needed = new Set<string>();

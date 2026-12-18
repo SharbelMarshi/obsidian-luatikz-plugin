@@ -1,4 +1,5 @@
 import { SVG_NS } from './sceneSvg';
+import { CIRCUIT_ICON_PATHS } from './circuitSymbolAtlas.generated';
 
 /**
  * Inline stroke icons for the visual editor toolbar (24x24 viewBox, styled
@@ -22,11 +23,35 @@ const p = (d: string): IconShape => ({ tag: 'path', d });
  * (the repo's esbuild predates the `satisfies` operator). */
 const defineIcons = <T extends Record<string, readonly IconShape[]>>(icons: T): T => icons;
 
+/**
+ * A component icon, drawn from the same compiled circuitikz geometry the
+ * canvas uses (see scripts/generate-circuit-symbol-atlas.mjs). These were
+ * hand-tuned paths, and the tuning never finished converging — the comment
+ * that used to sit here recorded four teeth on a resistor, then six, then
+ * seven — because an icon drawn by eye has nothing to be right against.
+ */
+export const circuitComponentIcon = (name: string): readonly IconShape[] =>
+	(CIRCUIT_ICON_PATHS[name] ?? []).map(p);
+
 export const EDITOR_ICONS = defineIcons({
 	select: [p('M4 3l7.5 17 2.4-7.1L21 10.5z')],
 	pan: [p('M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3')],
 	line: [p('M5 19L19 5')],
 	arrow: [p('M6 18L18 6M10 6h8v8')],
+	// The line group's other two: a junction dot, and a bent connector.
+	dot: [
+		p('M4 12h5M15 12h5'),
+		{ tag: 'circle', cx: 12, cy: 12, r: 3 },
+	],
+	'arc-line': [p('M4 17C8 7 16 7 20 17')],
+	'arc-arrow': [p('M4 17C8 7 16 7 20 17M20 17l-4.6-.6M20 17l-1.5-4.4')],
+	// A line with a head at both ends.
+	'double-arrow': [p('M4 12h16M4 12l4-4M4 12l4 4M20 12l-4-4M20 12l-4 4')],
+	// Z-order: two stacked cards, the front one lifted clear.
+	order: [
+		{ tag: 'rect', x: 3, y: 8, width: 11, height: 11, rx: 2 },
+		p('M10 5h9v9'),
+	],
 	path: [p('M3 19l5.5-9 4.5 4.5L21 5')],
 	bezier: [
 		p('M3 19C8 5 16 21 21 6'),
@@ -34,11 +59,6 @@ export const EDITOR_ICONS = defineIcons({
 		{ tag: 'circle', cx: 21, cy: 6, r: 1.4 },
 	],
 	freehand: [p('M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z')],
-	paint: [
-		p('M3.5 12L10.5 5l7 7-7 7z'),
-		p('M10.5 5L8 2.5'),
-		p('M19.6 13.8s-1.9 2.4-1.9 3.7a1.9 1.9 0 0 0 3.8 0c0-1.3-1.9-3.7-1.9-3.7z'),
-	],
 	rect: [{ tag: 'rect', x: 4, y: 6, width: 16, height: 12 }],
 	'rounded-rect': [{ tag: 'rect', x: 4, y: 6, width: 16, height: 12, rx: 4 }],
 	triangle: [p('M12 4l9 16H3z')],
@@ -57,72 +77,10 @@ export const EDITOR_ICONS = defineIcons({
 	text: [p('M5 5h14M12 5v14M9 19h6')],
 	math: [p('M18 5H6l7 7-7 7h12')],
 	plot: [p('M3 3v18h18'), p('M5 17c2.5-9 4.5-9 7-2s4.5 7 7-2')],
+	// The pair of arrowed axes the plot is drawn against.
+	axes: [p('M4 20V3M4 3l-2.2 2.6M4 3l2.2 2.6M4 20h17M21 20l-2.6-2.2M21 20l-2.6 2.2')],
 	objects: [p('M12 2l9 5-9 5-9-5z'), p('M3 12l9 5 9-5'), p('M3 17l9 5 9-5')],
-	// Seven shallow teeth, symmetric leads: the textbook american zigzag.
-	// Earlier revisions used four, then six, taller teeth and read as a
-	// spike train at toolbar size — the amplitude is now ±2.2 of the
-	// 24-unit box, just over a seventh of the zigzag span.
-	circuit: [p('M1 12h4l1.75 1.8l1.75-3.6l1.75 3.6l1.75-3.6l1.75 3.6l1.75-3.6l1.75 3.6l1.75-1.8h4')],
-	'c-resistor': [p('M1 12h4l1.75 1.8l1.75-3.6l1.75 3.6l1.75-3.6l1.75 3.6l1.75-3.6l1.75 3.6l1.75-1.8h4')],
-	'c-capacitor': [p('M1 12h8M15 12h8M9 5v14M15 5v14')],
-	'c-inductor': [p('M1 12h3M20 12h3'), p('M4 12c0-3.6 5.3-3.6 5.3 0c0-3.6 5.4-3.6 5.4 0c0-3.6 5.3-3.6 5.3 0')],
-	'c-voltage': [
-		{ tag: 'circle', cx: 12, cy: 12, r: 6 },
-		p('M1 12h5M18 12h5M8.2 12h2.4M9.4 10.8v2.4M13.4 12h2.4'),
-	],
-	'c-current': [
-		{ tag: 'circle', cx: 12, cy: 12, r: 6 },
-		p('M1 12h5M18 12h5M9.5 12h5M12.5 10l2 2-2 2'),
-	],
-	// Dependent (controlled) sources: the rhombus body circuitikz draws for
-	// the `american controlled …` bipoles.
-	'c-dep-voltage': [
-		p('M1 12h4M19 12h4'),
-		p('M5 12L12 6.4L19 12L12 17.6Z'),
-		// Same sign geometry as `c-voltage`, so the independent and dependent
-		// sources read as a pair in the menu.
-		p('M8.2 12h2.4M9.4 10.8v2.4M13.4 12h2.4'),
-	],
-	'c-dep-current': [
-		p('M1 12h4M19 12h4'),
-		p('M5 12L12 6.4L19 12L12 17.6Z'),
-		p('M9.5 12h5M12.5 10l2 2-2 2'),
-	],
-	'c-dep-empty': [
-		p('M1 12h4M19 12h4'),
-		p('M5 12L12 6.4L19 12L12 17.6Z'),
-	],
-	'c-battery': [p('M1 12h4M18 12h5M5 5v14M9 9v6M14 5v14M18 9v6')],
-	'c-cell': [p('M1 12h8M15 12h8M9 5v14M15 9v6')],
-	'c-resistor-box': [
-		p('M1 12h4M19 12h4'),
-		{ tag: 'rect', x: 5, y: 8, width: 14, height: 8 },
-	],
-	'c-dot': [
-		p('M2 12h7M15 12h7'),
-		{ tag: 'circle', cx: 12, cy: 12, r: 2.2 },
-		{ tag: 'circle', cx: 12, cy: 12, r: 0.8 },
-	],
-	'c-diode': [p('M1 12h6M17 12h6M7 6v12l10-6zM17 6v12')],
-	'c-led': [p('M2 14h5M15 14h7M7 9v10l8-5zM15 8v12M14 5l3-3M17 8l3-3')],
-	'c-switch': [
-		p('M1 12h4M19 12h4M6 12l10-7'),
-		{ tag: 'circle', cx: 5.5, cy: 12, r: 1.3 },
-		{ tag: 'circle', cx: 18.5, cy: 12, r: 1.3 },
-	],
-	'c-lamp': [
-		{ tag: 'circle', cx: 12, cy: 12, r: 6 },
-		p('M1 12h5M18 12h5M7.8 7.8l8.4 8.4M16.2 7.8l-8.4 8.4'),
-	],
-	'c-ammeter': [
-		{ tag: 'circle', cx: 12, cy: 12, r: 6 },
-		p('M1 12h5M18 12h5M9.6 15l2.4-6 2.4 6M10.6 13.2h2.8'),
-	],
-	'c-voltmeter': [
-		{ tag: 'circle', cx: 12, cy: 12, r: 6 },
-		p('M1 12h5M18 12h5M9.6 9l2.4 6 2.4-6'),
-	],
-	'c-ground': [p('M12 3v8M5 11h14M7.5 15h9M10 19h4')],
+	circuit: circuitComponentIcon('c-resistor'),
 	undo: [p('M9 14L4 9l5-5'), p('M4 9h9a7 7 0 0 1 7 7v3')],
 	redo: [p('M15 14l5-5-5-5'), p('M20 9h-9a7 7 0 0 0-7 7v3')],
 	duplicate: [
@@ -161,11 +119,17 @@ export const EDITOR_ICONS = defineIcons({
 	],
 });
 
-export type EditorIconName = keyof typeof EDITOR_ICONS;
+/**
+ * A fixed toolbar icon, or a component icon named `c-<catalogue id>`. The
+ * component icons are generated — one per catalogue row, 200-odd of them — so
+ * they are looked up rather than listed here.
+ */
+export type EditorIconName = keyof typeof EDITOR_ICONS | `c-${string}`;
 
 /** Build the icon `<svg>` from its shape list. */
 export function iconEl(doc: Document, name: EditorIconName): SVGSVGElement | null {
-	const shapes = EDITOR_ICONS[name];
+	const shapes = (EDITOR_ICONS as Record<string, readonly IconShape[]>)[name]
+		?? circuitComponentIcon(name);
 	if (!shapes?.length) {
 		return null;
 	}

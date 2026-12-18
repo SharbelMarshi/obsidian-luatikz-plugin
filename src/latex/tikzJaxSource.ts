@@ -1,5 +1,6 @@
 import { tidyTikzSource } from '../core/tikzSource';
 import { containsRtlMacro } from '../utils/rtlDetection';
+import { detectHeavyPackages } from './heavyPackages';
 import { extractRtlRuns, TIKZJAX_RTL_RAW_MACRO, type RtlRun } from './tikzJaxRtl';
 
 export type TikzJaxInputMode = 'bare-tikzpicture' | 'full-document' | 'raw';
@@ -264,10 +265,10 @@ function buildRenderPayload(
 	if (options.usesPgfplots) {
 		texPackages.pgfplots = '';
 	}
-	// circuitikz for `to[...]` bipoles and ground nodes — the LuaLaTeX stack
-	// always loads it, so the mobile engine mirrors that whenever the body
-	// could use it (loading it for a plain `to[bend …]` is harmless).
-	if (/\\begin\{circuitikz\}|\bto\s*\[|node\s*\[[^\]]*\bground\b/.test(body)) {
+	// circuitikz, from the same detector the LuaLaTeX preamble uses. These
+	// were two separate copies of the rule, and when they drifted the same
+	// note rendered on the desktop and failed on mobile.
+	if (detectHeavyPackages(body, options.extraPreamble).circuitikz) {
 		texPackages.circuitikz = '';
 	}
 

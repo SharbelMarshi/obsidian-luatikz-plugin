@@ -267,7 +267,15 @@ export class LuaLatexRenderer {
 
 		// Built once: every error below reports lines against the tex actually
 		// written to disk, so the offset cannot drift from the document.
-		const doc = buildLatexDocument(source, latexWrapperOptionsFromSettings(settings));
+		// `attempt > 0` means a previous try failed, so load circuitikz and
+		// pgfplots unconditionally: the preamble leaves them out when nothing
+		// in the source looks like it needs them, and the point of the retry
+		// is that a missed detection costs a second compile rather than
+		// leaving the user with an "Undefined control sequence".
+		const doc = buildLatexDocument(source, {
+			...latexWrapperOptionsFromSettings(settings),
+			forceHeavyPackages: attempt > 0,
+		});
 
 		const debugInfo: CompileDebugInfo = {
 			lualatexPath: lualatex,
@@ -292,7 +300,18 @@ export class LuaLatexRenderer {
 			};
 
 			try {
+				// -no-shell-escape: a ```tikz fence is arbitrary LuaLaTeX, and a
+				// note can arrive from a shared vault, a downloaded template or a
+				// sync conflict. Without the flag the compile inherits whatever
+				// shell_escape the local texmf.cnf sets, so \write18 and
+				// \directlua's os.execute are a note away from running.
+				//
+				// NOT --safer, which looks stronger and is unusable: luaotfload
+				// refuses to run under it ("luaotfload can't run with option
+				// --safer. Aborting") and fontspec loads luaotfload in every
+				// preamble we generate, so every render would fail with no PDF.
 				await spawnWithTimeout(lualatex, [
+					'-no-shell-escape',
 					'-interaction=nonstopmode',
 					'-halt-on-error',
 					texFileName,
@@ -302,6 +321,13 @@ export class LuaLatexRenderer {
 					const retried = await retryIfInputVanished();
 					if (retried) {
 						return retried;
+					}
+					// A package left out of the preamble is the one compile
+					// failure we can fix ourselves. Only worth a retry when
+					// something actually was left out — otherwise the second
+					// compile would write the identical document.
+					if (attempt === 0 && doc.omittedPackages.length) {
+						return this.compile(source, settings, errorContext, key, attempt + 1);
 					}
 				}
 				const logTail = await readAdapterLogTail(this.app, logAdapterPath);
