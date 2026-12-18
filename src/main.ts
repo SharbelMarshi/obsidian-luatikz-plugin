@@ -3,6 +3,7 @@ import type { Extension } from '@codemirror/state';
 import { formatExecError, killAllRunningCompiles } from './desktop/lualatexShell';
 import { sweepStalePluginTempFsDirs } from './core/pluginPaths';
 import { InstallNoticeModal } from './ui/installNoticeModal';
+import { registerTikzRibbon } from './editor/tikzRibbon';
 import { InlinePreviewManager } from './editor/inlinePreview';
 import { latexAutocompleteExtension } from './editor/latexAutocomplete';
 import { tikzIdeExtension } from './editor/tikzIdeGutter';
@@ -155,6 +156,8 @@ export default class LuaTikzPlugin extends Plugin {
 				isObsidianDarkMode,
 				this.app,
 			);
+
+			registerTikzRibbon(this, this.inlinePreview);
 
 			this.registerEditorExtension([
 				...extensionList(latexAutocompleteExtension()),

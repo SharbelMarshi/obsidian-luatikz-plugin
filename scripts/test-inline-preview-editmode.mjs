@@ -66,8 +66,8 @@ window.Element.prototype.instanceOf = function (cls) { return this instanceof cl
 globalThis.createDiv = opts => applyOpts(window.document.createElement('div'), opts);
 globalThis.createSpan = opts => applyOpts(window.document.createElement('span'), opts);
 
-const { preview } = await loadSrcModules(
-	{ preview: 'src/editor/inlinePreview.ts' },
+const { preview, ribbon } = await loadSrcModules(
+	{ preview: 'src/editor/inlinePreview.ts', ribbon: 'src/editor/tikzRibbon.ts' },
 	{
 		external: ['@codemirror/state', '@codemirror/view'],
 		stubs: {
@@ -317,5 +317,49 @@ assert.equal(manager.mode, 'edit');
 manager.disable();
 assert.equal(manager.mode, 'preview');
 assert.equal(window.document.querySelector('.luatikz-visual-editor'), null);
+
+// Exercise the ribbon through the actual manager and canvas.
+{
+	const fixture = makeManager();
+	const { manager, view, editorState, text } = fixture;
+	manager.disable();
+	let click;
+	let active = null;
+	ribbon.registerTikzRibbon({
+		app: { workspace: { getActiveViewOfType: () => active } },
+		addRibbonIcon(icon, label, callback) {
+			assert.equal(icon, 'pen-tool');
+			assert.match(label, /TikZ/);
+			click = callback;
+		},
+	}, manager);
+	click();
+	active = view;
+	view.getMode = () => 'preview';
+	click();
+	assert.deepEqual(editorState.lines, noteLines);
+	view.getMode = () => 'source';
+	editorState.lines = ['```js', 'foo', '```'];
+	editorState.cursor = { line: 1, ch: 0 };
+	click();
+	assert.equal(manager.enabled, false);
+	assert.deepEqual(editorState.lines, ['```js', 'foo', '```']);
+	editorState.lines = ['Before', '', 'After'];
+	click();
+	assert.equal(manager.mode, 'edit');
+	assert.ok(document.querySelector('.luatikz-visual-editor'));
+	assert.deepEqual(editorState.lines, ['Before', '```tikz', noteLines[2], '', noteLines[4], '```', 'After']);
+	assert.deepEqual(editorState.cursor, { line: 3, ch: 0 });
+	const once = text();
+	click();
+	assert.equal(text(), once);
+	manager.disable();
+	editorState.lines = ['Keep this text'];
+	editorState.cursor = { line: 0, ch: 4 };
+	click();
+	assert.equal(editorState.lines[0], 'Keep this text');
+	assert.equal(manager.mode, 'edit');
+	manager.disable();
+}
 
 console.log('inline-preview-editmode: ok');
